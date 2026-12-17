@@ -1,0 +1,16 @@
+name: Feature Request
+description: Suggest an enhancement or optimization for DaggerPort.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Feature Description
+      description: What would you like DaggerPort or Dagger Launcher to support?
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional Context
+      description: Any relevant hardware details, screenshots, or technical notes.

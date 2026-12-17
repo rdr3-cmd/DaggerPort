@@ -1,0 +1,52 @@
+//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+//! `src/texheap.rs`. Only a Windows target has D3D12.
+
+fn main() {
+    println!("cargo:rerun-if-changed=d3d12ma");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    // Embed the release shader when the SDK compiler is explicitly supplied.
+    // Other builds keep the runtime compiler used by the other post effects.
+    println!("cargo:rerun-if-env-changed=DAGGER_FXC");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for name in ["shadow_resolve", "hdr_repair", "hdr_contact", "interpolation_guard", "svgf", "wheel_stabilizer"] {
+        let source = if name == "hdr_contact" { "hdr_repair" } else { name };
+        println!("cargo:rerun-if-changed=src/{source}.hlsl");
+        let shader = out.join(format!("{name}.cso"));
+        if let Some(fxc) = std::env::var_os("DAGGER_FXC") {
+            let mut compiler = std::process::Command::new(fxc);
+            if name == "hdr_contact" {
+                compiler.args(["/D", "CONTACT_LIGHT=1"]);
+            }
+            let status = compiler
+                .args(["/nologo", "/O3", "/T", "cs_5_1", "/E", "main", "/Fo"])
+                .arg(&shader)
+                .arg(format!("src/{source}.hlsl"))
+                .status()
+                .expect("launch DAGGER_FXC");
+            assert!(status.success(), "{name} shader compilation failed");
+        } else {
+            std::fs::write(&shader, []).expect("create shader fallback marker");
+        }
+    }
+    let mut build = cc::Build::new();
+    build
+        .cpp(true)
+        .std("c++17")
+        // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
+        // on machines with Visual C++ Redistributable < 14.40).
+        .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
+        .include("d3d12ma")
+        .file("d3d12ma/D3D12MemAlloc.cpp")
+        .file("d3d12ma/shim.cpp")
+        .warnings(false);
+    // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
+    // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
+    // taken by a guard stays taken. GCC and Clang unwind by default.
+
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/EHsc");
+    }
+    build.compile("dagger_d3d12ma");
+}

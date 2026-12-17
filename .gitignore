@@ -1,0 +1,101 @@
+# ==============================================================================
+# DaggerPort — Git Ignore Rules
+# Keeps the repository strictly source-only (no game assets, binaries, logs,
+# local configs, caches, backups, or release archives).
+# ==============================================================================
+
+# Build outputs & compiled binaries
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.ilk
+*.map
+*.d
+*.dxil
+*.cso
+*.log
+*.dmp
+*.mdmp
+*.part
+*.tmp
+
+# Archives & packages
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+
+# Game data & console formats (never commit game files)
+*.rpf
+*.xvd
+*.xs
+*.pak
+
+# Rust build artifacts & downloaded third-party SDK runtimes
+/dagger-rs/target/
+/dagger-rs/target-diag/
+/dagger-rs/target-tracy/
+/dagger-rs/dist/
+/dagger-rs/runtimes/
+/dagger-rs/D3D12/
+/dagger-rs/dlss/
+/dagger-rs/fsr/
+/dagger-rs/streamline/
+/dagger-rs/xess/
+/dagger-rs/.cache/
+/dagger-rs/cache/
+/dagger-rs/data/
+/dagger-rs/dumps/
+/dagger-rs/game/
+/dagger-rs/logs/
+/dagger-rs/saves/
+/dagger-rs/storage/
+/dagger-rs/Run-Bench.ps1
+/dagger-rs/sdl3-license.txt
+
+# Local runtime state, saves, caches, captures & user settings
+/rs-data/
+/rs-cache/
+/rs-cap/
+/logs/
+/captures/
+/cache/
+/saves/
+/dagger-launcher.ini
+/settings.ini
+/bindings.ini
+/uw-options.ini
+/dagger-pso-lib*.bin
+
+# Local staging, backups, IDE/agent folders & temporary dev files
+/release/
+/backup/
+/backups/
+/bin/
+/obj/
+/ref/
+/NVIDIA Corporation/
+/.claude/
+/.vscode/
+/.idea/
+/worktrees/
+
+# Legacy local workspace files (not part of the DaggerPort release source)
+/src/
+/include/
+/shader/
+/tools/
+/build.cmd
+/ApplyDaggerOptimizations.cmd
+/Dagger-RS.cmd
+/Dagger-RS-PrepareShaders.cmd
+/RunDaggerLive.cmd
+/*_FA.md
+/*HANDOFF*.md
+/*REPORT*.md
+/*CHANGELOG*.md
+/SHADOW_BUILD.md

@@ -1,0 +1,169 @@
+# DaggerPort
+
+**DaggerPort** is a high-performance Windows DirectX 12 compatibility runtime and desktop launcher built in **Rust** and **C# WPF**. It translates console DirectX 12 graphics, DXIL shaders, DirectStorage I/O, audio, and controller/PC input directly to modern Windows PCs across **NVIDIA**, **AMD**, and **Intel** GPUs — with native ultrawide support, dedicated real-time RT/shadow denoising, AI upscaling, VBlank-paced Frame Generation, and an automatic hardware-aware launcher.
+
+---
+
+## Key Features
+
+### Graphics, Denoising & Visual Stability Pipeline
+- **Dagger SVGF v3.1 Dedicated G-Buffer Denoiser (`svgf.hlsl`):** Two-pass fused HDR sanitizer and G-Buffer-guided spatiotemporal denoiser that separates surface albedo from noisy ray-traced lighting and shadows (~0.7 ms GPU cost). Features reactive smoke/exhaust/particle protection, dark wet night-asphalt coplanar repair, and isolated night-firefly suppression while keeping warm streetlights, vehicles, and indoor surfaces completely clean.
+- **Wheel Motion Stabilizer (`wheel_stabilizer.hlsl`):** Stabilizes spinning vehicle tire and rim motion vectors to rigid-body velocity prior to SVGF, DLSS, and Frame Generation — eliminating wheel blur, ghosting, and noise in motion.
+- **Temporal Shadow Noise Filter & Glint Reduction (`shadowfix.hlsl`):** Multi-mode sun-shadow denoiser (`Temporal`, `Spatial`, `Classic`) paired with isolated highlight glint suppression.
+- **Contact Lighting Filter:** Reduces grain and chromatic speckle in dark shadows and floor reflections under HDR upscaling, with optional motion-edge refinement.
+- **RTX Dynamic Vibrance & 0-FPS In-Game Vibrance:** Automatic NVIDIA driver profile configuration (`nvprofile`) enabling NVIDIA RTX Dynamic Vibrance on RTX GPUs (with customizable intensity & saturation), plus a built-in zero-FPS-cost shader vibrance engine (`Balanced`, `Subtle`, `Dynamic RTX-Style`, `Dynamic Vivid`) for AMD, Intel, and non-NVIDIA App setups.
+- **HDR10 Output:** Native BT.2020 PQ HDR10 presentation queried directly via `IDXGIOutput6`, with automatic fallback to SDR when Windows HDR is off.
+- **Native Ultrawide & Any-Resolution Support (`dagger-ultrawide`):** Built-in 21:9, 32:9, and 16:10 display patching with properly scaled HUD, minimap, aspect ratio, and loading artwork.
+- **Post-Processing Shader Toggles:** Cleanly toggle Depth of Field, Motion Blur (with limit & scale), Vignette, Aim/Speed Vignette, Dark Screen Edges, and Heat Haze.
+
+### Upscaling & Frame Generation
+- **NVIDIA DLSS Super Resolution:** Runs **Preset K (Transformer)** by default for sharp thin architecture lines, crisp hair/foliage, and minimal shimmer (with optional Preset E fast CNN mode), plus AMD **RCAS** / **CAS** post-sharpening and optional **NVIDIA DLSS Ray Reconstruction**.
+- **AMD FidelityFX Super Resolution (FSR 3.1) & Intel XeSS:** Full drop-in support for non-NVIDIA and cross-vendor GPUs.
+- **VBlank-Paced Frame Generation (2x / 3x / 4x):**
+  - Supports **NVIDIA DLSS Frame Generation** (Streamline, RTX 40/50), **AMD FSR 3.1 Frame Generation** (2x on every modern GPU), and **Intel XeSS Frame Generation** (2x on NVIDIA/AMD, up to 4x on Intel Arc).
+  - Lock-free VBlank display pacer (`SCREEN` synchronized) eliminates render-thread `Present()` stalls and busy-spin CPU overhead.
+  - **FSR Interpolation Guard (`interpolation_guard.hlsl`):** Automatically repairs displaced background pixels around moving vehicles and high-contrast edges in interpolated FSR 2x frames.
+
+### High-FPS Engine & Memory Optimizations
+- **Direct CPU-Mapped VRAM Fed Heap (Resizable BAR):** Enabled automatically when the GPU supports `D3D12_HEAP_TYPE_GPU_UPLOAD` (large BAR / Resizable BAR), writing the graphics fed heap directly in-place into VRAM using `SFENCE` write-combining drains — eliminating thousands of copy-queue transfers and graphics-queue waits per frame (falls back automatically to the copy queue on non-ReBAR systems; override with `DAGGER_HEAP_DIRECT=0`).
+- **Per-Command-List Descriptor Entry Reuse:** Caches resolved `Own::None` descriptor table entries per host command list (up to 4,096 entries) across draw calls, slashing CPU bind overhead in dense city scenes (override with `DAGGER_LIST_REUSE=0`).
+- **Deferred Thin Command Streams (`dagger-list-*`):** Multi-threaded command list translation with smart CPU-aware thread priority scheduling that preserves audio and input responsiveness on 6-core/12-thread CPUs.
+- **Smart VRAM Budget, Compaction & Alias-Pool Sharing (`D3D12MA`):** Elastic VRAM budgeting calibrated against live Windows DXGI budgets (`8 GB` Compact mode vs. `12–32 GB` Standard mode), periodic background texture-heap compaction, and GPU compute detiling (`detile_gpu`).
+- **Non-Blocking In-World PSO Compilation & Early Driver Cache Trim:** Bounded waits for non-critical graphics pipelines during gameplay prevent long frame freezes while keeping cull and startup shaders strictly synchronous; early DXCache trimming protects 16 GB RAM systems from paging stalls.
+- **Adaptive DirectStorage Streaming & Inflate Cache:** Multi-lane decompression with an adaptive RAM-backed inflate cache and AVX2/SSE4.2 SIMD acceleration (`dagger-deflate` / `zlib-rs`).
+- **Adaptive Distant Detail Upgrade:** Automatically elevates cramped default horizon imposters, distant heightmap shadows, and texture streaming according to available VRAM (8 GB safe vs. 12+ GB extended).
+
+### PC Input, Audio & Telemetry
+- **Native 1:1 PC Mouse & Keyboard (`mouselook`, `mnk`, `native_actions`):** True 1:1 mouse aiming, live `bindings.ini` hot-reloading, mouse cursor support in menus and pause map, keyboard driving (`W`/`S` throttle/brake with customizable camera auto-center), scroll-wheel weapon switching, and native PC action bindings (headlights, quick-throw, shoulder switch, swim dive, vehicle drive-by aim).
+- **PlayStation DualSense / DualShock & Xbox Controller Support:** Automatic button prompt switching (`Auto`, `Keyboard`, `Xbox`, `PlayStation`), native USB/Bluetooth HID support, adaptive triggers, light bar, and DualSense USB audio haptics.
+- **Dedicated Audio Engine:** Low-latency XMA / Opus audio decoding (`dagger-opus`) with configurable buffer size (`60–150 ms`) and high-priority audio scheduling.
+- **F9 Live Performance HUD:** Compact, low-overhead D3D12 telemetry overlay showing rendered FPS, Frame Generation total FPS, frametime graph, 1%/0.1% lows, GPU/CPU load, live VRAM breakdown, and pipeline counts.
+
+### Dagger Launcher v2.1 (Unified Configuration & Smart Hardware Tuner)
+All graphics, engine, display, control, gameplay, audio, and advanced settings live cleanly inside **Dagger Launcher** (replacing any legacy in-game settings overlay):
+- **DXGI Hardware Probe (`HardwareProbe.cs`):** Detects your real discrete GPU (`IDXGIFactory1`), 64-bit VRAM and live OS DXGI memory budget (`IDXGIAdapter3`), CPU model and thread count, system RAM, true physical monitor resolution and refresh rate (`EnumDisplaySettingsW`, immune to DPI scaling), and installed upscaler/FG DLLs.
+- **One-Click Precision "Recommended for this PC":** Scores your GPU relative to monitor pixel load (1080p, 1440p, 3440×1440 Ultrawide, 4K) and configures the ideal quality preset, VRAM budget, Compact/Standard allocation, upscaler + DLSS Preset K, Frame Generation + Interpolation Guard, audio buffer, vibrance mode, and the full zero-noise rendering stack automatically.
+- **Complete Engine & RT Control Tab:** Exposes all **109+ graphics and engine settings** organized into **Graphics**, **Engine & RT** (Lighting & Atmosphere, Shadows & Ray Tracing, Reflections & Water, World/Characters/Vehicles/Materials, LOD & Texture Distance Scales, Engine Internals), **Display**, **Controls**, **Gameplay**, **Audio**, and **Advanced**.
+- **Built-In Diagnostics & Session Reporter (`SessionReport.cs`):** Captures structured logs, memory/frametime metrics, F7 frame captures, and exports clean local ZIP diagnostic bundles.
+
+---
+
+## Repository Structure
+
+```text
+.
+├── dagger-rs/                  # Rust runtime workspace (DirectX 12 translation & HLE)
+│   ├── apps/dagger/            # Main executable (CLI, hooks, loader, shader prep, nvprofile)
+│   ├── crates/
+│   │   ├── dagger-core/        # Core types & shared primitives
+│   │   ├── dagger-deflate/     # Fast native decompression (libdeflate)
+│   │   ├── dagger-formats/     # Texture detiling, XMA audio, container formats
+│   │   ├── dagger-game/        # Title hook tables, settings schema, UI prompt hooks
+│   │   ├── dagger-gpu/         # D3D12 host, SVGF v3.1, Wheel Stabilizer, ShadowFix, DLSS/FSR/XeSS, FG pacer, ReBAR heapfeed
+│   │   ├── dagger-hle/         # OS/HLE modules (DirectStorage, GameInput, Audio, Mouselook, Settings)
+│   │   ├── dagger-loader/      # PE/image mapper, detours, console instruction emulation
+│   │   ├── dagger-opus/        # Opus audio decoder bindings
+│   │   ├── dagger-pe/          # PE parser
+│   │   ├── dagger-pipeline/    # Pipeline cache & container tooling
+│   │   ├── dagger-shader/      # Console DXIL translator, optimizer, post-FX stripping
+│   │   ├── dagger-tracy/       # Optional Tracy profiler markers
+│   │   └── dagger-ultrawide/   # Built-in ultrawide & any-resolution patcher
+│   ├── shaders/                # Hand-tuned HLSL shader replacements (replace / replace-stable)
+│   ├── scripts/                # Verification (check.ps1) and runtime downloader (get-runtimes.ps1)
+│   └── third-party/            # Bundled C/C++ libraries (libdeflate, opus)
+├── launcher/                   # C# WPF Launcher & standalone Windows Setup installer
+│   ├── DaggerLauncher.cs       # Main WPF UI & launch orchestrator
+│   ├── HardwareProbe.cs        # DXGI hardware probe & precision recommendation engine
+│   ├── SessionReport.cs        # Structured diagnostic logger & ZIP exporter
+│   ├── installer/Setup.cs      # Self-contained Setup / Uninstall wizard
+│   ├── icon/                   # Application icon and hero artwork
+│   └── build.cmd               # Zero-dependency .NET Framework 4 build script
+└── .github/                    # GitHub Actions CI & issue templates
+```
+
+---
+
+## Requirements
+
+- **OS:** Windows 10 (21H2+) or Windows 11 (24H2 recommended for Direct VRAM `GPU_UPLOAD` / Resizable BAR support)
+- **GPU:** DirectX 12 Feature Level 12_0+ GPU (NVIDIA RTX/GTX, AMD Radeon RX, or Intel Arc) with at least **6 GB VRAM** (8 GB+ recommended; 12–16 GB+ for High/Ultra)
+- **CPU / RAM:** 8+ logical threads and 16 GB RAM recommended
+- **Build Tools (for building from source):**
+  - [Rust toolchain](https://rustup.rs/) (see `dagger-rs/rust-toolchain.toml`, Edition 2024)
+  - Visual Studio 2022 Build Tools (Desktop development with C++ + Windows SDK / `dxc.exe`)
+  - Built-in Windows `.NET Framework 4` (`csc.exe`, included with Windows — no extra SDK required for the launcher)
+
+---
+
+## Building from Source
+
+### 1. Build the Rust Runtime (`dagger.exe`)
+
+```powershell
+cd dagger-rs
+cargo build --release --bin dagger
+```
+
+Output binary: `dagger-rs\target\release\dagger.exe`
+
+### 2. Build the Launcher (`DaggerLauncher.exe`)
+
+```cmd
+launcher\build.cmd
+```
+
+Output binary: `DaggerLauncher.exe` (in the repository root)
+
+### 3. Download Official Third-Party Runtimes (D3D12 Agility SDK, DLSS, FSR, XeSS, SDL3)
+
+```powershell
+.\dagger-rs\scripts\get-runtimes.ps1 -Destination .\dagger-rs\target\release
+```
+
+### 4. Run Automated Tests & Checks
+
+```powershell
+.\dagger-rs\scripts\check.ps1 -Scope Full
+```
+
+---
+
+## In-Game Hotkeys
+
+| Key | Action |
+|---|---|
+| `F9` | Toggle Performance HUD (cycle compact / detailed / off) |
+| `F7` | Toggle First-Person Camera (and mark diagnostic frames in Debug mode) |
+| `F6` | Toggle manual mouse cursor lock / unlock |
+| `F5` | Toggle Force On-Foot control mode |
+| `F8` | Cycle vehicle camera auto-center mode (`Auto` / `On` / `Off`) |
+| `[` / `]` | Adjust 1:1 mouse aim sensitivity live |
+| `Alt + Enter` | Toggle Borderless Fullscreen / Windowed mode |
+
+> All graphics, ray tracing, upscaling, Frame Generation, display, audio, and control settings are configured cleanly in **Dagger Launcher** before launch.
+
+---
+
+## Useful Environment Variables
+
+| Variable | Description |
+|---|---|
+| `DAGGER_HEAP_DIRECT=0` | Disable Direct ReBAR VRAM fed heap and force copy-queue uploads |
+| `DAGGER_LIST_REUSE=0` | Disable per-list descriptor table entry reuse cache |
+| `DAGGER_SVGF=1 \| strong \| 0` | Select Dagger SVGF v3.1 mode (`1` recommended, `strong` ultra-clean, `0` off) |
+| `DAGGER_WHEEL_STABILIZE=0` | Disable spinning wheel motion-vector stabilizer |
+| `DAGGER_FG_GUARD=0` | Disable FSR 3.1 interpolation artifact guard |
+| `DAGGER_DLSS_PRESET=K \| E` | Force DLSS Preset K (Transformer, default) or Preset E (CNN) |
+| `DAGGER_RTX_VIBRANCE=1 \| 0` | Enable/disable NVIDIA RTX Dynamic Vibrance in driver profile |
+| `DAGGER_COMPACT_VRAM=1 \| 0` | Override Compact (< 10 GB) vs. Standard VRAM allocation mode |
+| `DAGGER_DSTORAGE_WORKERS=N` | Override DirectStorage decompression worker thread count |
+
+---
+
+## Legal & Disclaimer
+
+DaggerPort does **not** include, distribute, or provide any copyrighted game files, game binaries, or proprietary assets. Users must supply their own legally owned copy. All third-party runtime libraries (DirectX 12 Agility SDK, NVIDIA DLSS, AMD FidelityFX, Intel XeSS, SDL3) are downloaded directly from their respective publishers.
+
+## License
+
+Licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)).

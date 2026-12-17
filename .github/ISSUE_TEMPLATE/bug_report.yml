@@ -1,0 +1,28 @@
+name: Bug or Crash Report
+description: Report a crash, rendering defect, or performance issue in DaggerPort.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach a **Diagnostic Report ZIP** (`Advanced -> Debug mode -> Full report -> Export report ZIP`) whenever possible so the issue can be diagnosed accurately.
+  - type: input
+    id: specs
+    attributes:
+      label: System Specs
+      description: GPU (+ VRAM), CPU, RAM, Windows version, and monitor resolution / refresh rate.
+      placeholder: "RTX 3060 Ti 8GB, i5-12400, 16GB RAM, Win11 24H2, 3440x1440 @ 180Hz"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, where in-game it occurred, and your current Launcher graphics settings.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce this reliably?
