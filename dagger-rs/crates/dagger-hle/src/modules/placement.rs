@@ -528,6 +528,14 @@ pub extern "system" fn CreateThread(
     thread
 }
 
+/// Number of logical processors available to the frame/subrender thread pool
+/// (the bound core mask if active, otherwise host available parallelism).
+pub fn effective_frame_threads() -> usize {
+    bound_to()
+        .map(|m| m.count_ones() as usize)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
 /// better cores); in the other modes the host's call as it is.

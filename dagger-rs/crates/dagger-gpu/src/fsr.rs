@@ -417,6 +417,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth: named[1],
                 vectors: named[2],
                 vectors_override: None,
+                wheel_chaos: None,
                 render: title.render,
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,

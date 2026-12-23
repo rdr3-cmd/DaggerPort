@@ -68,6 +68,7 @@ mod svgf;
 mod wheel_stabilizer;
 pub(crate) mod render_audit;
 pub(crate) mod pixel_probe;
+pub(crate) mod car_debug;
 pub mod capture;
 pub mod console;
 pub mod copyback;

@@ -10,8 +10,15 @@ fn main() {
     // Other builds keep the runtime compiler used by the other post effects.
     println!("cargo:rerun-if-env-changed=DAGGER_FXC");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    for name in ["shadow_resolve", "hdr_repair", "hdr_contact", "interpolation_guard", "svgf", "wheel_stabilizer"] {
-        let source = if name == "hdr_contact" { "hdr_repair" } else { name };
+    for (name, source, entry) in [
+        ("shadow_resolve", "shadow_resolve", "main"),
+        ("hdr_repair", "hdr_repair", "main"),
+        ("hdr_contact", "hdr_repair", "main"),
+        ("interpolation_guard", "interpolation_guard", "main"),
+        ("svgf_p0", "svgf", "main_pass0"),
+        ("svgf_p1", "svgf", "main_pass1"),
+        ("wheel_stabilizer", "wheel_stabilizer", "main"),
+    ] {
         println!("cargo:rerun-if-changed=src/{source}.hlsl");
         let shader = out.join(format!("{name}.cso"));
         if let Some(fxc) = std::env::var_os("DAGGER_FXC") {
@@ -20,7 +27,7 @@ fn main() {
                 compiler.args(["/D", "CONTACT_LIGHT=1"]);
             }
             let status = compiler
-                .args(["/nologo", "/O3", "/T", "cs_5_1", "/E", "main", "/Fo"])
+                .args(["/nologo", "/O3", "/T", "cs_5_1", "/E", entry, "/Fo"])
                 .arg(&shader)
                 .arg(format!("src/{source}.hlsl"))
                 .status()

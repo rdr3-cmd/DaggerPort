@@ -191,9 +191,9 @@ RWTexture2D<float4> g_dst : register(u0);
 
 float3 sanitize(float3 c) {
     return float3(
-        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
-        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
-        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0
+        (c.r > 0.0) ? min(c.r, 65504.0) : 0.0,
+        (c.g > 0.0) ? min(c.g, 65504.0) : 0.0,
+        (c.b > 0.0) ? min(c.b, 65504.0) : 0.0
     );
 }
 
@@ -204,10 +204,12 @@ float4 load_clamped(int2 p) {
 
 float3 to_work_sanitized(float3 c) {
 #if SHARPEN_HDR
-    // Hue-preserving perceptual Reinhard: sqrt(m / (1 + m)) / m == rsqrt(m * (1 + m)).
-    // Replaces div + sqrt + div with a single hardware rsqrt per tap.
+    // Log2 perceptual FP16 mapping: maps the full finite FP16 range [0, 65504]
+    // smoothly into [0, 1] without losing bright light sources, headlights,
+    // streetlamps, indoor lamps, or bloom to a Reinhard asymptote!
     float m = max(c.r, max(c.g, c.b));
-    return (m > 1e-6) ? c * rsqrt(m * (1.0 + m)) : float3(0.0, 0.0, 0.0);
+    float tm = sqrt(log2(1.0 + m) * (1.0 / 16.0));
+    return (m > 0.0) ? c * (tm * rcp(m)) : float3(0.0, 0.0, 0.0);
 #else
     return saturate(c);
 #endif
@@ -217,13 +219,16 @@ float3 from_work(float3 t, float max_linear) {
 #if SHARPEN_HDR
     t = max(t, 0.0);
     float tm = max(t.r, max(t.g, t.b));
-    float u = min(tm, 0.9999);
-    float u2 = u * u;
-    float m = u2 * rcp(max(1.0 - u2, 1e-4));
-    // Bound linear peak relative to local neighborhood so highlights never
-    // spike near the Reinhard asymptote into bloom blowups or fireflies.
+    if (tm <= 1e-7) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float u = min(tm, 1.0);
+    float m = exp2(u * u * 16.0) - 1.0;
+    // Limit overshoot both locally and at the FP16 storage boundary while
+    // preserving full headroom for bright light sources and bloom.
     m = min(m, max_linear * 1.25 + 0.25);
-    return tm > 1e-6 ? t * (m * rcp(max(tm, 1e-6))) : float3(0.0, 0.0, 0.0);
+    m = min(m, 65504.0);
+    return t * (m * rcp(tm));
 #else
     return saturate(t);
 #endif

@@ -48,32 +48,102 @@ std::arch::global_asm!(
     ".def dagger_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc dagger_read_in_place",
     "dagger_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    "shr rcx, 3",
+    "test r8, r8",
+    "jz 9f",
     ".globl dagger_read_in_place_at",
     "dagger_read_in_place_at:",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
+    "cmp r8, 8",
+    "jb 1f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "1:",
+    "cmp r8, 4",
+    "jb 2f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "2:",
+    "cmp r8, 2",
+    "jb 3f",
+    "mov ax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "sub r8, 2",
+    "3:",
+    "test r8, r8",
+    "jz 9f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
     ".globl dagger_read_in_place_end",
     "dagger_read_in_place_end:",
+    "9:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl dagger_read_in_place_fault",
     "dagger_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl dagger_read_in_place_sse2",
+    ".def dagger_read_in_place_sse2; .scl 2; .type 32; .endef",
+    ".seh_proc dagger_read_in_place_sse2",
+    "dagger_read_in_place_sse2:",
+    ".seh_endprologue",
+    // Caller guarantees `r8 >= 16`. Uses only Windows-x64 volatile regs (rcx, rdx, r8, r9, r10, r11, xmm0..xmm3)
+    // and zero `vzeroupper` instructions (avoids AVX transition penalty on small/medium copies).
+    "lea r10, [rdx + r8 - 16]",
+    "lea r11, [rcx + r8 - 16]",
+    "mov r9, r8",
+    "shr r9, 6",
+    "jz 3f",
+    ".globl dagger_read_in_place_sse2_at",
+    "dagger_read_in_place_sse2_at:",
+    "4:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "dec r9",
+    "jnz 4b",
+    "3:",
+    "mov r9, r8",
+    "and r9, 63",
+    "shr r9, 4",
+    "jz 5f",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "dec r9",
+    "jnz 1b",
+    "5:",
+    "test r8, 15",
+    "jz 2f",
+    "movdqu xmm0, xmmword ptr [r10]",
+    "movdqu xmmword ptr [r11], xmm0",
+    ".globl dagger_read_in_place_sse2_end",
+    "dagger_read_in_place_sse2_end:",
+    "2:",
+    "xor eax, eax",
+    "ret",
+    ".globl dagger_read_in_place_sse2_fault",
+    "dagger_read_in_place_sse2_fault:",
+    "mov eax, 1",
     "ret",
     ".seh_endproc",
     ".p2align 4",
@@ -81,65 +151,55 @@ std::arch::global_asm!(
     ".def dagger_read_in_place_avx2; .scl 2; .type 32; .endef",
     ".seh_proc dagger_read_in_place_avx2",
     "dagger_read_in_place_avx2:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
-    "shr rcx, 7",
+    // Caller guarantees `r8 >= 512` and CPU supports AVX2.
+    "lea r10, [rdx + r8 - 32]",
+    "lea r11, [rcx + r8 - 32]",
+    "mov r9, r8",
+    "shr r9, 7",
     "jz 3f",
     ".globl dagger_read_in_place_avx2_at",
     "dagger_read_in_place_avx2_at:",
     "4:",
-    "vmovdqu ymm0, ymmword ptr [rsi]",
-    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
-    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
-    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
-    "vmovdqu ymmword ptr [rdi], ymm0",
-    "vmovdqu ymmword ptr [rdi + 32], ymm1",
-    "vmovdqu ymmword ptr [rdi + 64], ymm2",
-    "vmovdqu ymmword ptr [rdi + 96], ymm3",
-    "add rsi, 128",
-    "add rdi, 128",
-    "dec rcx",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "dec r9",
     "jnz 4b",
     "3:",
-    "mov rcx, r8",
-    "and rcx, 127",
-    "shr rcx, 5",
+    "mov r9, r8",
+    "and r9, 127",
+    "shr r9, 5",
     "jz 5f",
     "1:",
-    "vmovdqu ymm0, ymmword ptr [rsi]",
-    "vmovdqu ymmword ptr [rdi], ymm0",
-    "add rsi, 32",
-    "add rdi, 32",
-    "dec rcx",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "dec r9",
     "jnz 1b",
     "5:",
-    "vzeroupper",
-    "2:",
-    "mov rcx, r8",
-    "and rcx, 31",
-    "shr rcx, 3",
-    "rep movsq",
-    "mov rcx, r8",
-    "and rcx, 7",
-    "rep movsb",
+    "test r8, 31",
+    "jz 2f",
+    "vmovdqu ymm0, ymmword ptr [r10]",
+    "vmovdqu ymmword ptr [r11], ymm0",
     ".globl dagger_read_in_place_avx2_end",
     "dagger_read_in_place_avx2_end:",
+    "2:",
+    "vzeroupper",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl dagger_read_in_place_avx2_fault",
     "dagger_read_in_place_avx2_fault:",
     "vzeroupper",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
 );
@@ -149,11 +209,15 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn dagger_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn dagger_read_in_place_sse2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn dagger_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static dagger_read_in_place_at: u8;
     static dagger_read_in_place_end: u8;
     static dagger_read_in_place_fault: u8;
+    static dagger_read_in_place_sse2_at: u8;
+    static dagger_read_in_place_sse2_end: u8;
+    static dagger_read_in_place_sse2_fault: u8;
     static dagger_read_in_place_avx2_at: u8;
     static dagger_read_in_place_avx2_end: u8;
     static dagger_read_in_place_avx2_fault: u8;
@@ -163,6 +227,14 @@ unsafe extern "C" {
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    // Small/medium copies (16..511 B) stay in SSE2 to avoid `vzeroupper` transition cost.
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
+    if len < 16 {
+        return unsafe { dagger_read_in_place(dst, src, len) };
+    }
+    if len < 512 {
+        return unsafe { dagger_read_in_place_sse2(dst, src, len) };
+    }
     let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
         2 => true,
         1 => false,
@@ -172,11 +244,10 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
             has
         }
     };
-    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    if avx2 {
         unsafe { dagger_read_in_place_avx2(dst, src, len) }
     } else {
-        unsafe { dagger_read_in_place(dst, src, len) }
+        unsafe { dagger_read_in_place_sse2(dst, src, len) }
     }
 }
 
@@ -199,10 +270,16 @@ fn install() {
             let rip = context.Rip as usize;
             let at = std::ptr::addr_of!(dagger_read_in_place_at) as usize;
             let end = std::ptr::addr_of!(dagger_read_in_place_end) as usize;
+            let sse2_at = std::ptr::addr_of!(dagger_read_in_place_sse2_at) as usize;
+            let sse2_end = std::ptr::addr_of!(dagger_read_in_place_sse2_end) as usize;
             let avx2_at = std::ptr::addr_of!(dagger_read_in_place_avx2_at) as usize;
             let avx2_end = std::ptr::addr_of!(dagger_read_in_place_avx2_end) as usize;
             if rip >= at && rip < end {
                 context.Rip = std::ptr::addr_of!(dagger_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if rip >= sse2_at && rip < sse2_end {
+                context.Rip = std::ptr::addr_of!(dagger_read_in_place_sse2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if rip >= avx2_at && rip < avx2_end {

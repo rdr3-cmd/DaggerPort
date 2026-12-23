@@ -15,7 +15,7 @@ using Microsoft.Win32;
 static class Setup
 {
     const string AppName = "GTA Vi";
-    const string Version = "2.1";
+    const string Version = "2.2";
     const string TitleExe = "game_scarlett_master.exe";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DaggerPort-GTAVi";
     static readonly Color Bg = Color.FromArgb(14, 10, 22), Card = Color.FromArgb(26, 20, 38), Fg = Color.FromArgb(236, 238, 243),
@@ -85,8 +85,21 @@ static class Setup
         if (sb.Length == 0) sb.AppendLine("[launcher]");
         sb.AppendLine("title_exe = " + gameExe);
         File.WriteAllText(ini, sb.ToString(), new UTF8Encoding(false));
+        // Ensure nvngx_dlss*.dll are also available right beside dagger.exe (root) without duplicating them in payload.zip.
+        string dlssDir = Path.Combine(dir, "dlss");
+        if (Directory.Exists(dlssDir))
+        {
+            foreach (var dll in new[] { "nvngx_dlss.dll", "nvngx_dlssd.dll" })
+            {
+                string src = Path.Combine(dlssDir, dll);
+                string dst = Path.Combine(dir, dll);
+                if (File.Exists(src) && !File.Exists(dst))
+                    try { File.Copy(src, dst, true); } catch { }
+            }
+        }
         // Apply NVIDIA driver profile defaults (shader heap, max performance, RTX Dynamic Vibrance) if NVIDIA GPU present.
         string daggerExe = Path.Combine(dir, "dagger-rs", "target", "release", "dagger.exe");
+        if (!File.Exists(daggerExe)) daggerExe = Path.Combine(dir, "dagger.exe");
         if (File.Exists(daggerExe))
         {
             progress(92, "Configuring NVIDIA driver profile...");
@@ -107,6 +120,11 @@ static class Setup
         try { File.Copy(Assembly.GetExecutingAssembly().Location, setupCopy, true); } catch { }
         progress(94, "Making shortcuts...");
         string launcher = Path.Combine(dir, AppName + ".exe");
+        if (!File.Exists(launcher))
+        {
+            string alt = Path.Combine(dir, "DaggerLauncher.exe");
+            if (File.Exists(alt)) launcher = alt;
+        }
         Shortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"), launcher, dir);
         string menu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName);
         Directory.CreateDirectory(menu);
@@ -187,9 +205,9 @@ static class Setup
         try { Directory.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName), true); } catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
         // Only what setup put there (never the game's own files).
-        foreach (var name in new[] { "dagger-rs", "rs-data", "rs-cache", "logs" })
+        foreach (var name in new[] { "dagger-rs", "rs-data", "rs-cache", "logs", "D3D12", "dlss", "fsr", "streamline", "ultrawide", "shader-replace" })
             try { Directory.Delete(Path.Combine(dir, name), true); } catch { }
-        foreach (var name in new[] { AppName + ".exe", "DaggerLauncher.exe", "dagger.exe", "dagger-launcher.ini" })
+        foreach (var name in new[] { AppName + ".exe", "DaggerLauncher.exe", "dagger.exe", "dagger-launcher.ini", "bindings.ini", "nvngx_dlss.dll", "nvngx_dlssd.dll" })
             try { File.Delete(Path.Combine(dir, name)); } catch { }
         // This program cannot delete itself while running: a short command does it after.
         string me = Path.Combine(dir, "Uninstall.exe");

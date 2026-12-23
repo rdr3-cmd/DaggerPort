@@ -492,6 +492,124 @@ enum Why {
     NoHeap,
 }
 
+// Exact-page placement makes a blanket full-overlap threshold unnecessary.
+// DAGGER_ALIAS_SHARE_MIN can still tighten sharing on either packer.
+const TILED_MIN: f64 = 0.0;
+
+/// Even a whole-page overlap can corrupt the previous frame's R11G11B10 scene
+/// colour. Keep the format separate on both packers without disabling sharing
+/// globally. The existing byte and HDR limits can only restrict sharing further.
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
+        };
+        Self {
+            // Explicitly empty disables just this rule, leaving the older safeguards intact.
+            own: own.map_or_else(|| vec![DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(TILED_MIN).clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("DAGGER_ALIAS_OWN").ok().as_deref(),
+                std::env::var("DAGGER_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("DAGGER_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+
+    /// Count distinct shared guest pages against the smaller member's
+    /// original page count. The tile packer also indexes pages directly,
+    /// so denying a pair in the matrix alone would not keep it apart.
+    fn sharing(
+        &self,
+        formats: &[i32],
+        force_own: &[bool],
+        pages: &mut [Vec<[usize; 2]>],
+        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        tiled: bool,
+    ) -> Vec<Vec<bool>> {
+        let n = pages.len();
+        let mut shares = vec![vec![false; n]; n];
+        let own: Vec<_> = formats
+            .iter()
+            .zip(force_own.iter())
+            .map(|(f, &extra)| extra || self.own.contains(f))
+            .collect();
+        if self.min == 0.0 && self.whole.is_empty() {
+            for there in by_page.values() {
+                for &i in there {
+                    if own[i] {
+                        if tiled {
+                            pages[i].clear();
+                        }
+                    } else {
+                        for &j in there {
+                            shares[i][j] = i != j && !own[j];
+                        }
+                    }
+                }
+            }
+            return shares;
+        }
+        let whole: Vec<_> = formats.iter().map(|f| self.whole.contains(f)).collect();
+        let mut detach = own.clone();
+        let mut counts = vec![0usize; n];
+        for i in 0..n {
+            if own[i] {
+                continue;
+            }
+            counts.fill(0);
+            for page in &pages[i] {
+                for &j in &by_page[page] {
+                    counts[j] += 1;
+                }
+            }
+            for j in i + 1..n {
+                if own[j] || counts[j] == 0 {
+                    continue;
+                }
+                let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
+                let fraction = counts[j] as f64 / pages[smaller].len() as f64;
+                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                if fraction >= min {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                } else {
+                    detach[smaller] = true;
+                }
+            }
+        }
+        if tiled {
+            for (indices, detach) in pages.iter_mut().zip(detach) {
+                if detach {
+                    indices.clear();
+                }
+            }
+        }
+        shares
+    }
+
+    fn protected_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        members.filter_map(|(format, size)| self.own.contains(&format).then_some(size)).sum()
+    }
+}
+
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
 /// kind: targets, other textures, buffers.
 fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
@@ -507,6 +625,28 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap)
+            if policy.automatic
+                && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+        {
+            // Retry before publishing any places. Never fall straight to
+            // a committed allocation for *every* member on an 8 GiB card.
+            tracing::warn!("alias pool: retrying without automatic R11G11B10 isolation");
+            let fallback = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
+            try_layout(members, range, placement, &fallback)
+        }
+        result => result,
+    }
+}
+
+fn try_layout(
+    members: &BTreeMap<usize, Member>,
+    range: (usize, usize),
+    placement: u64,
+    policy: &AliasPolicy,
+) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -593,25 +733,37 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             spans,
         });
     }
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
-    }
-    // Issue #215 / DaggerPort #1816: two alias-pool members
-    // that share a console physical page usually overlap on only part of their bytes,
-    // and the title reads retained bytes from the non-overlapping part even across an
-    // UNDEFINED barrier. Allowing arbitrary host overlap overwrote those bytes and
-    // produced bright red/blue/purple outlines along water edges and silhouettes over
-    // water. Limit host overlap to each pair's common console bytes scaled to host size.
-    //
-    // PR #443 (rison1337, issues #295 / #322): even with exact guest page overlap,
-    // the shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV have incompatible opaque
-    // native layouts when only partially overlapping — keep them disjoint on both
-    // the tiled (#5693) and placed packers.
+    let formats: Vec<i32> = ones.iter().map(|o| o.desc.Format.0).collect();
+    // When Dagger SVGF is enabled, it reads the G-Buffer Albedo target
+    // (screen-size R8G8B8A8_TYPELESS / R8G8B8A8_UNORM_SRGB RT) right before
+    // DLSS — after the title's lighting pass has finished. Keep only those
+    // screen-size Albedo RTs disjoint (~7-14 MB) so post-lighting alias-pool
+    // passes cannot overwrite G-Buffer Albedo before SVGF demodulation, while
+    // keeping the rest of the tiled AliasPool compact (~868 MB vs 1011 MB).
+    let protect_svgf_albedo = crate::svgf::enabled() && policy.automatic;
+    let force_own: Vec<bool> = ones
+        .iter()
+        .map(|o| {
+            protect_svgf_albedo
+                && o.desc.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && o.desc.Width >= 1024
+                && o.desc.Height >= 512
+                && (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+                && matches!(o.desc.Format.0, 27 | 29)
+        })
+        .collect();
+    let protected_bytes = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)))
+        + ones
+            .iter()
+            .zip(force_own.iter())
+            .filter_map(|(o, &extra)| (extra && !policy.own.contains(&o.desc.Format.0)).then_some(o.size))
+            .sum::<u64>();
+    let mut shares = policy.sharing(&formats, &force_own, &mut pages_of, &by_page, tiled);
+    // Two alias-pool members that share a console physical page usually overlap on
+    // only part of their bytes, and the title reads retained bytes from the
+    // non-overlapping part even across an UNDEFINED barrier. Keep partially
+    // overlapping cross-format HDR textures and shoreline float pairs disjoint on
+    // both the tiled and placed packers.
     let limit_overlap = !tiled && alias_overlap_limit();
     let common_bytes = |a: &One, b: &One| -> u64 {
         let mut total = 0u64;
@@ -624,43 +776,35 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
         total
     };
-    let mut isolate_tiled: Vec<usize> = Vec::new();
+    let mut isolated = 0usize;
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
             if !shares[i][j] {
                 continue;
             }
-            if ones[i].desc.Dimension != ones[j].desc.Dimension
-                || format_family(ones[i].desc.Format) != format_family(ones[j].desc.Format)
-            {
-                let common = common_bytes(&ones[i], &ones[j]);
-                if incompatible_texture_alias((&ones[i].desc, ones[i].bytes), (&ones[j].desc, ones[j].bytes), common) {
-                    shares[i][j] = false;
-                    shares[j][i] = false;
-                    if tiled {
-                        // Detach the Focus RGBA8 screen target (or otherwise the smaller
-                        // member) from shared guest page indices so `tile_layout` allocates
-                        // disjoint tiles using `shares` and never maps it onto any tile
-                        // occupied by an incompatible-format partner.
-                        let detach = if is_focus_rgba8_target(&ones[i].desc) && !is_focus_rgba8_target(&ones[j].desc) {
-                            i
-                        } else if is_focus_rgba8_target(&ones[j].desc) && !is_focus_rgba8_target(&ones[i].desc) {
-                            j
-                        } else if ones[i].size <= ones[j].size {
-                            i
-                        } else {
-                            j
-                        };
-                        if !isolate_tiled.contains(&detach) {
-                            isolate_tiled.push(detach);
-                        }
-                    }
+            let (a, b) = (&ones[i], &ones[j]);
+            let conflict = if tiled {
+                incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
+            } else {
+                is_shoreline_float_pair(&a.desc, &b.desc)
+                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
+            };
+            if !conflict {
+                continue;
+            }
+            shares[i][j] = false;
+            shares[j][i] = false;
+            if tiled {
+                let smaller = if a.size <= b.size { i } else { j };
+                if !pages_of[smaller].is_empty() {
+                    pages_of[smaller].clear();
+                    isolated += 1;
                 }
             }
         }
     }
-    for i in isolate_tiled {
-        pages_of[i].clear();
+    if isolated != 0 {
+        tracing::info!(isolated, "alias pool: separated partially overlapping HDR textures in the tiled heap");
     }
     let common: Vec<Vec<u64>> = if limit_overlap {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
@@ -713,7 +857,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let allow = |i: usize, j: usize| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
             let common = common[i][j];
-            if incompatible_texture_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
                 return 0;
             }
             allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
@@ -809,6 +953,10 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[2].store(held, Relaxed);
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
+        own_formats = ?policy.own,
+        whole_formats = ?policy.whole,
+        minimum = policy.min,
+        protected_bytes,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
          own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
          them share a page",
@@ -857,36 +1005,26 @@ fn tile_layout(
     let tile = PAGE as u64;
     let n = sizes.len();
     let tiles_of = |i: usize| sizes[i].0.div_ceil(tile) as usize;
-    // The members in tiles over each page (a member's pages past its tiles
-    // are not its).
-    let mut over: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    for i in (0..n).filter(|&i| !whole[i]) {
-        for &page in pages_of[i].iter().take(tiles_of(i)) {
-            over.entry(page).or_default().push(i);
-        }
-    }
+    // Only whole members need a placement search. After that, the first
+    // occurrence of a page is its canonical tile for reserved resources.
     let mut index: HashMap<[usize; 2], u32> = HashMap::new();
     let mut on: Vec<Vec<usize>> = Vec::new();
-    let fits = |there: &[usize], i: usize| there.iter().all(|&j| j == i || shares[i][j]);
-    // The whole members first, largest first, each at the lowest offset on
-    // its alignment where every tile takes it; a page of its not given a
-    // tile yet goes on the tile it lies on there (with the members over
-    // it), so the members over its pages share its tiles.
     let mut offsets = vec![0u64; n];
     let mut wholes: Vec<usize> = (0..n).filter(|&i| whole[i]).collect();
     wholes.sort_by_key(|&i| (std::cmp::Reverse(sizes[i].0), i));
-    let empty = Vec::new();
     for i in wholes {
         let (count, step) = (tiles_of(i), (sizes[i].1 / tile).max(1) as usize);
         let pages = &pages_of[i];
         let takes = |at: usize| {
             (0..count).all(|k| {
-                let there = on.get(at + k).unwrap_or(&empty);
-                let fresh = pages.get(k).filter(|p| !index.contains_key(*p));
-                fits(there, i)
-                    && fresh.is_none_or(|p| {
-                        over.get(p).unwrap_or(&empty).iter().all(|&m| !there.contains(&m) && fits(there, m))
+                let t = at + k;
+                on.get(t).is_none_or(|there| {
+                    there.iter().all(|&j| {
+                        // Two missing pages are private tails, never a match.
+                        let other = t - (offsets[j] / tile) as usize;
+                        shares[i][j] && pages.get(k).is_some_and(|p| pages_of[j].get(other) == Some(p))
                     })
+                })
             })
         };
         let mut at = 0;
@@ -898,54 +1036,37 @@ fn tile_layout(
         }
         for k in 0..count {
             on[at + k].push(i);
-            if let Some(&page) = pages.get(k)
-                && !index.contains_key(&page)
-            {
-                index.insert(page, (at + k) as u32);
-                on[at + k].extend(over.get(&page).unwrap_or(&empty));
+            if let Some(&page) = pages.get(k) {
+                index.entry(page).or_insert((at + k) as u32);
             }
         }
         offsets[i] = at as u64 * tile;
     }
-    // Every other page, in the order of their names, on the first tile
-    // whose members all share a page with every member over it (a whole
-    // one's past its own pages, mostly), else on a new tile.
-    let mut rest: Vec<[usize; 2]> = over.keys().filter(|p| !index.contains_key(*p)).copied().collect();
-    rest.sort_unstable();
-    let whole_tiles = on.len();
-    for page in rest {
-        let members = &over[&page];
-        // (Never a tile a member over it is on already: two of its own
-        // tiles would be one.)
-        let at = (0..whole_tiles).find(|&t| members.iter().all(|&m| !on[t].contains(&m) && fits(&on[t], m)));
-        let at = at.unwrap_or_else(|| {
-            on.push(Vec::new());
-            on.len() - 1
-        });
-        index.insert(page, at as u32);
-        on[at].extend(members);
-    }
-    // The tiles of members in tiles over their pages.
-    let mut maps: Vec<Option<Vec<u32>>> = vec![None; n];
+    // Policy and format exclusions have detached a partner by clearing
+    // its pages. Every remaining distinct page gets its own tile, in
+    // deterministic page order, even if another page of the pair overlaps.
+    let mut rest = Vec::new();
     for i in (0..n).filter(|&i| !whole[i]) {
-        maps[i] = Some(pages_of[i].iter().take(tiles_of(i)).map(|p| index[p]).collect());
+        rest.extend(pages_of[i].iter().take(tiles_of(i)).filter(|p| !index.contains_key(*p)).copied());
     }
-    let takes = |on: &[Vec<usize>], t: usize, i: usize| on.get(t).is_none_or(|there| fits(there, i));
-    for i in 0..n {
-        let Some(map) = maps[i].as_mut() else { continue };
-        let mut t = 0;
+    rest.sort_unstable();
+    rest.dedup();
+    let mut top = on.len() as u32;
+    for page in rest {
+        index.insert(page, top);
+        top += 1;
+    }
+    let mut maps = vec![None; n];
+    for i in (0..n).filter(|&i| !whole[i]) {
+        let mut map = Vec::with_capacity(tiles_of(i));
+        map.extend(pages_of[i].iter().take(tiles_of(i)).map(|p| index[p]));
         while map.len() < tiles_of(i) {
-            if t == on.len() {
-                on.push(Vec::new());
-            }
-            if !on[t].contains(&i) && takes(&on, t, i) {
-                on[t].push(i);
-                map.push(t as u32);
-            }
-            t += 1;
+            map.push(top);
+            top += 1;
         }
+        maps[i] = Some(map);
     }
-    (offsets, maps, on.len() as u64)
+    (offsets, maps, u64::from(top))
 }
 
 /// A member (or its tiles of its own) as [`pack`] lays it out.
@@ -1115,63 +1236,38 @@ fn incompatible_float_alias(
     is_shoreline_float_pair(a, b)
 }
 
-/// Groups typeless/typed DXGI formats that share the same physical texel
-/// footprint and hardware swizzle family.
-fn format_family(format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> u32 {
-    match format.0 {
-        1..=4 => 1,         // R32G32B32A32
-        5..=8 => 5,         // R32G32B32
-        9..=14 => 9,        // R16G16B16A16
-        15..=18 => 15,      // R32G32
-        19..=22 => 19,      // R32G8X24 / D32S8
-        23..=25 => 23,      // R10G10B10A2
-        26 => 26,           // R11G11B10_FLOAT
-        27..=32 => 27,      // R8G8B8A8
-        33..=38 => 33,      // R16G16
-        39..=43 => 39,      // R32 / D32
-        44..=47 => 44,      // R24G8 / D24S8
-        48..=52 => 48,      // R8G8
-        53..=59 => 53,      // R16 / D16
-        60..=65 => 60,      // R8
-        87 | 90 | 91 => 87, // B8G8R8A8
-        other => other as u32,
-    }
-}
-
-/// Screen-size RGBA8/BGRA8 render-target/UAV textures (including the Focus
-/// LS+RS screen effect target): keep them disjoint from non-RGBA8 alias
-/// partners so opaque D3D12 tile swizzle / color compression never turns
-/// screen effects into block garbage.
-fn is_focus_rgba8_target(d: &D3D12_RESOURCE_DESC) -> bool {
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    };
-    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && d.Width >= 1024
-        && d.Height >= 512
-        && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)).0 != 0
-        && matches!(d.Format.0, 27..=32 | 87 | 90 | 91)
-}
-
-/// Rejects host tile/offset sharing ONLY for known incompatible pairs:
-/// 1. Shoreline float pairs (`incompatible_float_alias`);
-/// 2. Screen-size RGBA8/BGRA8 RT/UAV targets (Focus LS+RS) aliasing any
-///    resource of a different format family.
-/// Leaving all other alias-pool members free to share tiles keeps the shared
-/// alias heap compact (~450-600 MB instead of ~2.0 GB on 8 GB GPUs).
-fn incompatible_texture_alias(
+/// Cross-format HDR writes through partially shared tiles can leave bright
+/// fringes on foliage and water. Check the descriptors before walking the
+/// page spans. Only equal-sized allocations can fully overlap.
+fn incompatible_tiled_2d_pair(
     (a, bytes_a): (&D3D12_RESOURCE_DESC, u64),
     (b, bytes_b): (&D3D12_RESOURCE_DESC, u64),
-    common: u64,
+    common: impl FnOnce() -> u64,
 ) -> bool {
-    if incompatible_float_alias((a, bytes_a), (b, bytes_b), common) {
-        return true;
-    }
-    let same_kind = a.Dimension == b.Dimension && format_family(a.Format) == format_family(b.Format);
-    if same_kind {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    };
+    if a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
         return false;
     }
-    is_focus_rgba8_target(a) || is_focus_rgba8_target(b)
+    if a.Format == b.Format {
+        return false;
+    }
+    let rw = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let is_hdr_float_rw = |d: &D3D12_RESOURCE_DESC| {
+        (d.Flags & rw).0 != 0
+            && matches!(
+                d.Format,
+                DXGI_FORMAT_R11G11B10_FLOAT
+                    | DXGI_FORMAT_R16G16B16A16_FLOAT
+                    | DXGI_FORMAT_R32G32B32A32_FLOAT
+            )
+    };
+    is_hdr_float_rw(a) && is_hdr_float_rw(b) && (bytes_a != bytes_b || common() < bytes_a)
 }
 
 /// Maximum host byte overlap allowed between two alias-pool members that share `common`
@@ -1223,33 +1319,27 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, incompatible_texture_alias, tile_layout, PAGE};
+    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout, AliasPolicy, PAGE};
 
     #[test]
-    fn focus_rgba8_and_partial_cross_format_pairs_are_isolated() {
+    fn partial_hdr_cross_format_pairs_are_isolated_and_r11g11b10_is_protected() {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
-        let focus = D3D12_RESOURCE_DESC {
+        let hdr11 = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 2000,
             Height: 832,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: DXGI_FORMAT_R11G11B10_FLOAT,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let hdr = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R11G11B10_FLOAT, ..focus };
-        let rgba8_srgb = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ..focus };
+        let hdr16 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..hdr11 };
         let full = 8 << 20;
         let part = 4 << 20;
-        // Focus RGBA8 never aliases a different format family even on full overlap.
-        assert!(incompatible_texture_alias((&focus, full), (&hdr, full), full));
-        // Same RGBA8 format family can still share cleanly.
-        assert!(!incompatible_texture_alias((&focus, full), (&rgba8_srgb, full), full));
-        // Non-Focus cross-format textures keep sharing tiles to stay under 8 GB VRAM.
-        let r16 = D3D12_RESOURCE_DESC { Width: 512, Height: 512, Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..focus };
-        let r8 = D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UNORM, ..r16 };
-        assert!(!incompatible_texture_alias((&r16, full), (&r8, full), full));
-        assert!(!incompatible_texture_alias((&r16, full), (&r8, part), part));
+        assert!(incompatible_tiled_2d_pair((&hdr11, full), (&hdr16, part), || part));
+        assert!(!incompatible_tiled_2d_pair((&hdr11, full), (&hdr16, full), || full));
+        let policy = AliasPolicy::new(None, None, None);
+        assert_eq!(policy.own, [DXGI_FORMAT_R11G11B10_FLOAT.0]);
     }
 
     #[test]
@@ -1345,13 +1435,12 @@ mod tiled_layout_tests {
         shares[0][1] = true;
         shares[1][0] = true;
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        // The whole one on its own pages; 1 over its page, then on 0's
-        // second tile (they share), then a new tile (not 2's).
+        // Only the first page is shared. The two overflow tiles are private.
         assert_eq!(offsets[0], 0);
         assert!(maps[0].is_none());
-        assert_eq!(maps[1].as_deref(), Some(&[0, 1, 3][..]));
+        assert_eq!(maps[1].as_deref(), Some(&[0, 3, 4][..]));
         assert_eq!(maps[2].as_deref(), Some(&[2][..]));
-        assert_eq!(top, 4);
+        assert_eq!(top, 5);
         // Sound: no tile holds two members that do not share.
         let mut on = vec![Vec::new(); top as usize];
         for t in 0..2 {

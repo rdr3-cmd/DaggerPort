@@ -233,13 +233,20 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         return;
     };
     dagger_hle::title_wc_heap(base + c.wc_heap_allocator);
+    install_wc_demand(c, base);
+    let target = crate::mods::ultrawide_target();
+    // Native and oversized ini runs can write these same capacity sites.
+    // Settle those before touching any site. A rejected patch falls back
+    // to the ordinary title path; a successful one owns all three pools.
+    if target.is_some_and(|t| !t.hosted) && dagger_ultrawide::settle() {
+        tracing::info!("hook: dagger-ultrawide owns the render pools and back-buffer budget");
+        return;
+    }
     let enlarged = enlarge_render_pools(c, base);
-    backbuffer_budget(c, base, enlarged);
+    backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
 }
 
-/// Only a complete set of checked patches qualifies for Series S DLAA.
-/// Back buffers still need their own budget if any of these steps fail.
-fn enlarge_render_pools(c: &dagger_game::hooks::Capacities, base: usize) -> bool {
+fn install_wc_demand(c: &dagger_game::hooks::Capacities, base: usize) {
     // The heap committed as it is used: both entries hooked, or the heap
     // stays the title's own commit (at the size patched below).
     let entries = [
@@ -271,6 +278,11 @@ fn enlarge_render_pools(c: &dagger_game::hooks::Capacities, base: usize) -> bool
             }
         }
     }
+}
+
+/// Only a complete set of checked patches qualifies for Series S DLAA.
+/// Back buffers still need their own budget if any of these steps fail.
+fn enlarge_render_pools(c: &dagger_game::hooks::Capacities, base: usize) -> bool {
     // SAFETY (every patch below): the table is for this exact image (its
     // hash), mapped at `base`; each patch replaces bytes it compares
     // first with as many, and no title code runs yet.
@@ -404,16 +416,22 @@ fn enlarge_render_pools(c: &dagger_game::hooks::Capacities, base: usize) -> bool
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
-fn backbuffer_budget(c: &dagger_game::hooks::Capacities, base: usize, enlarged: bool) {
+fn backbuffer_budget(
+    c: &dagger_game::hooks::Capacities,
+    base: usize,
+    enlarged: bool,
+    target: Option<crate::mods::UltrawideTarget>,
+) {
     let sites = c.backbuffer_budget;
-    let early = budget_now(dagger_hle::settings::output_size())
-        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h)));
-    // Only the first settings apply knows the actual output (including
-    // fallback from an unsupported 16:10 size). Patch each site once.
+    let early = budget_now(dagger_hle::settings::output_size(), target.is_some())
+        .map(|(w, h)| ((w, h), patch_backbuffer_budget(&sites, base, w, h, None)));
+    // The first settings apply settles any pending resolution. Patch each
+    // site once and only certify the actual output for Series S DLAA.
     dagger_hle::settings::on_output(move |w, h| {
+        let ((w, h), ui) = backbuffer_target((w, h), target, dagger_ultrawide::settle);
         let ready = match early {
             Some((size, patched)) => patched && size == (w, h),
-            None => patch_backbuffer_budget(&sites, base, w, h),
+            None => patch_backbuffer_budget(&sites, base, w, h, ui),
         };
         if enlarged && ready {
             dagger_hle::dlss::render_pools_ready(w, h);
@@ -421,38 +439,47 @@ fn backbuffer_budget(c: &dagger_game::hooks::Capacities, base: usize, enlarged: 
     });
 }
 
-/// The output size to budget for before the title runs: the environment's,
-/// when the title lists it. A size it does not list (16:10) is the run's
-/// only if `dagger-ultrawide`'s any-resolution patches went in, which the
-/// first settings apply settles (`dagger_hle::settings` `ui_layout`: the
-/// listed size inside it otherwise), so its budget waits for that.
-fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    output.filter(|&(w, h)| dagger_game::settings::title_lists(w, h))
+/// Even a listed mode can be superseded by the Ultrawide toggle.
+fn budget_now(output: Option<(u32, u32)>, pending: bool) -> Option<(u32, u32)> {
+    output.filter(|&(w, h)| !pending && dagger_game::settings::title_lists(w, h))
+}
+
+fn backbuffer_target(
+    title: (u32, u32),
+    pending: Option<crate::mods::UltrawideTarget>,
+    settle: impl FnOnce() -> bool,
+) -> ((u32, u32), Option<(u32, u32)>) {
+    match pending {
+        Some(target) if settle() => (target.output, Some(target.ui)),
+        _ => (title, None),
+    }
 }
 
 /// The budget for a `w` x `h` output (`None` before the size is known).
-fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+fn backbuffer_budget_for(w: u32, h: u32, ui: Option<(u32, u32)>) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    // At 4K `ui_layout` turns the UI plane off: the output's set only. Else
-    // it is 3840x2160, or, for a size the title does not list (16:10), up
-    // to dagger-ultrawide's UI size (its Series S target); a block larger than
-    // the use is fine there, as its patches skip the leftover check
-    // (title+0x247AF2B).
-    let ui_plane = if (w, h) == (3840, 2160) {
+    // At 4K `ui_layout` turns the UI plane off unless an explicit ultrawide UI size is set.
+    let ui_plane = if ui.is_none() && (w, h) == (3840, 2160) {
         0
     } else {
-        let (ui_w, ui_h) = dagger_game::settings::ui_plane(w, h);
+        let (ui_w, ui_h) = ui.unwrap_or_else(|| dagger_game::settings::ui_plane(w, h));
         2 * surface(ui_w, ui_h)
     };
     u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
-fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h: u32) -> bool {
-    let Some(size) = backbuffer_budget_for(w, h) else { return false };
+fn patch_backbuffer_budget(
+    sites: &[(usize, u8, u32); 2],
+    base: usize,
+    w: u32,
+    h: u32,
+    ui: Option<(u32, u32)>,
+) -> bool {
+    let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {
         let code = |n: u32| {
@@ -463,8 +490,6 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
         // SAFETY: the table is for this exact image, mapped at `base`; the
         // stock bytes are compared before the write; the back buffers'
         // creation, the only code that runs these, has not run yet.
-        // If `dagger-ultrawide` already sized this budget larger for native/ultrawide
-        // output, keep its larger budget rather than shrinking or failing readiness.
         let cur = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 5) };
         let cur_size = u32::from_le_bytes([cur[1], cur[2], cur[3], cur[4]]);
         if cur[0] == opcode && cur_size > size {
@@ -477,7 +502,11 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    let ui_desc = match ui {
+        Some((uw, uh)) => format!("UI plane {uw}x{uh}"),
+        None => "UI plane at 4K".to_owned(),
+    };
+    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output ({ui_desc}), {patched} of 2 budgets patched");
     patched == sites.len()
 }
 
@@ -2967,37 +2996,45 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
+    use crate::mods::UltrawideTarget;
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
+        // Listed without a pending ultrawide target: budgeted immediately.
+        assert_eq!(budget_now(Some((1920, 1080)), false), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160)), false), Some((3840, 2160)));
+        // Pending ultrawide target waits for settle() even on listed sizes.
+        assert_eq!(budget_now(Some((1920, 1080)), true), None);
+        // Unlisted 16:10 / 21:9 wait for the first settings apply.
+        assert_eq!(budget_now(Some((2560, 1600)), false), None);
+        assert_eq!(budget_now(Some((3440, 1440)), false), None);
+        assert_eq!(budget_now(Some((3840, 2400)), false), None);
+        assert_eq!(budget_now(None, false), None);
     }
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
         // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0520_0000));
-        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x05E0_0000));
-        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
-        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
-        assert_eq!(backbuffer_budget_for(0, 0), None);
+        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720, None), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0, None), None);
     }
 
     #[test]
-    fn budgets_at_16_10_hold_the_larger_ui_plane() {
-        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
-        assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x0680_0000));
-        assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x05A0_0000));
-        assert_eq!(backbuffer_budget_for(3840, 2400), Some(0x0900_0000));
+    fn budgets_at_16_10_and_ultrawide_hold_the_larger_ui_plane() {
+        // 16:10 outputs + 3840x2400 UI plane (30x19 tiles of 64 KiB).
+        assert_eq!(backbuffer_budget_for(2560, 1600, None), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200, None), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400, None), Some(0x0920_0000));
+        // 3440x1440 (27x12 tiles) + 5160x2160 UI plane (41x17 tiles).
+        let uw = UltrawideTarget { output: (3440, 1440), ui: (5160, 2160), hosted: true };
+        assert_eq!(backbuffer_target((1920, 1080), Some(uw), || true), ((3440, 1440), Some((5160, 2160))));
+        assert_eq!(backbuffer_target((1920, 1080), Some(uw), || false), ((1920, 1080), None));
+        assert_eq!(backbuffer_budget_for(3440, 1440, Some((5160, 2160))), Some(0x0800_0000));
     }
 
     #[test]

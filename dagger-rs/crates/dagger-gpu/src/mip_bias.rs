@@ -220,9 +220,33 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(console_desc(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// Upgrades standard anisotropic material/road/world samplers from console 4x/8x
+/// to crisp PC 16x Anisotropic Filtering (0 ms cost on modern GPUs, zero shimmer,
+/// leaves comparison/min/max/point/flat-LOD samplers untouched). Opt-out: `DAGGER_AF16=0`.
+fn af16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DAGGER_AF16").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+fn upgrade_anisotropy(mut desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    if af16_enabled()
+        && desc.Filter == D3D12_FILTER_ANISOTROPIC
+        && desc.MaxAnisotropy < 16
+        && desc.MaxLOD > desc.MinLOD
+    {
+        desc.MaxAnisotropy = 16;
+    }
+    desc
+}
+
+/// The sampler the title made, with 16x AF upgrade and any configured mip bias.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = upgrade_anisotropy(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;

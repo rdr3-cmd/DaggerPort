@@ -83,7 +83,7 @@ pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
 /// Nothing with `DAGGER_HEAP_DIRECT` and `DAGGER_OBJECT_DIRECT` off (two loads).
 pub(crate) fn cut(number: u64) {
     let heap = direct::in_use();
-    let obj = crate::bufobj::direct_wanted();
+    let obj = crate::bufobj::direct_wanted() || crate::shadow::object_direct_active();
     if !heap && !obj {
         return;
     }
@@ -328,9 +328,12 @@ const SCRATCH_CAP: usize = 4 << 20;
 const SHARD_SCRATCH_CAP: usize = 1 << 20;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
-const MAX_SPAN_BYTES: u64 = 256 << 10;
+const MAX_SPAN_BYTES: u64 = 512 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
+/// Series X main-render sends carry ~11,500 small writes with ~1.5-2.0 MiB of
+/// sub-2048 B gaps; 4 MiB keeps them collapsed into ~140 contiguous DMA blocks
+/// instead of overflowing at 768 KiB into 1,650+ individual `CopyBufferRegion`s.
+const MAX_BRIDGED_GAP_BYTES: u64 = 4096 << 10;
 
 fn coalesce_gap() -> u64 {
     static GAP: OnceLock<u64> = OnceLock::new();
@@ -3122,6 +3125,7 @@ pub(crate) fn line(frames: f64) {
 /// bytes behind it and those bytes, within [`LIE_CLOSE`] and those bytes,
 /// and further.
 static LIE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static LIE_DIAG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // [small_in, large_in, blocks_out, cards_own_empty]
 const LIE_NEAR: u64 = 64;
 const LIE_CLOSE: u64 = 4096;
 
@@ -3166,10 +3170,15 @@ fn lie_line(frames: f64) {
     if c[0] == 0.0 {
         return;
     }
+    let d = LIE_DIAG.each_ref().map(|x| x.swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
-        "the fed graphics heap's copies by where they lie (DAGGER_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
+        "the fed graphics heap's copies by where they lie (DAGGER_CARD_TIMES), per frame: {:.1} sends of {:.1} copies (small_in={:.1} large_in={:.1} blocks_out={:.1} cards_own_empty={:.1}); sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
         c[0],
         c[1],
+        d[0],
+        d[1],
+        d[2],
+        d[3],
         c[2],
         c[3],
         c[4],
@@ -3251,7 +3260,14 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         SPARE.set(queued);
         return;
     };
+    let diag_on = crate::cardzones::on();
+    if diag_on {
+        LIE_DIAG[1].fetch_add(queued.len() as u64, Ordering::Relaxed);
+    }
     if !sc.writes.is_empty() {
+        if diag_on {
+            LIE_DIAG[0].fetch_add(sc.writes.len() as u64, Ordering::Relaxed);
+        }
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3271,6 +3287,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             ..
         } = &mut *sc;
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
+        if diag_on && cards_own_slice.is_empty() {
+            LIE_DIAG[3].fetch_add(1, Ordering::Relaxed);
+        }
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
         partition_overlapping_small_writes(
             &queued, writes, small_min, small_max, overlap_writes, conflict_seqs, components,
@@ -3286,6 +3305,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
                 skip_ranges.as_slice()
             };
+            let before_q = queued.len();
             flush_sharded_batch(
                 writes,
                 scratch_pool,
@@ -3299,6 +3319,9 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 &mut queued,
                 &mut made,
             );
+            if diag_on {
+                LIE_DIAG[2].fetch_add(queued.len().saturating_sub(before_q) as u64, Ordering::Relaxed);
+            }
         }
         if !overlap_writes.is_empty() {
             // Only the rare small writes that literally overlap a large write

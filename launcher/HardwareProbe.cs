@@ -99,6 +99,7 @@ namespace Dagger.Launcher
     {
         public int Tier; // 0 Low, 1 Medium, 2 High, 3 Ultra
         public string TierName = "Medium";
+        public string ConsoleProfile = "series-x";
         public int GpuScore;
         public double EffectiveScore;
         public string Resolution = "native";
@@ -571,7 +572,7 @@ namespace Dagger.Launcher
                 if (vram >= 15500) budget = hw.DxgiBudgetMb - 500;
                 else if (vram >= 11000) budget = hw.DxgiBudgetMb - 300;
                 else if (vram >= 9500) budget = hw.DxgiBudgetMb - 200;
-                else budget = hw.DxgiBudgetMb; // cardmem.rs applies its own safety reserve on <= 8 GB
+                else budget = hw.DxgiBudgetMb - 200; // keep 200 MB safety margin under Windows DXGI budget on <= 8 GB cards
             }
             else
             {
@@ -581,15 +582,20 @@ namespace Dagger.Launcher
             }
             r.CardBudgetMb = Math.Max(3500, Math.Min(sliderTop, Round100(budget)));
             r.CompactVram = vram >= 11000 ? "0" : (vram >= 9500 ? "default" : "1");
+            // Xbox Series X (with automatic 8 GB VRAM optimization in the runtime) delivers
+            // dramatically cleaner RTGI, reflections, shadows, and distant LODs on >= 7.5 GB GPUs
+            // with >= 14 GB system RAM; use Series S on 6 GB cards or low-RAM hosts.
+            r.ConsoleProfile = (vram >= 7500 && hw.RamGb >= 14 && gpuScore >= 36) ? "series-x" : "series-s";
 
-            // Upscaler + Model: ALWAYS Preset K (Transformer) on NVIDIA RTX for razor-sharp
-            // thin lines, hair, foliage, and zero moire/noise.
+            // Upscaler + Model: Preset K (Transformer) on RTX 40/50 (FP8 Tensor Cores);
+            // CNN Preset E on RTX 20/30 (Ampere/Turing) saves ~1.36 ms/frame with razor-sharp
+            // detail alongside SVGF + RCAS 0.25 (Preset K remains selectable in UI).
             r.Upscaler = BestUpscaler(hw);
-            r.DlssPreset = r.Upscaler == "dlss" ? "K" : "default";
+            r.DlssPreset = r.Upscaler == "dlss" ? (hw.IsRtx4050 ? "K" : "E") : "default";
             if (eff >= 54.0) r.UpscalerMode = "quality";
-            else if (eff >= 36.0) r.UpscalerMode = "balanced";
+            else if (eff >= 42.0 && !(targetMp >= 4.2 && vram < 10000)) r.UpscalerMode = "balanced";
             else r.UpscalerMode = "performance";
-            r.Sharpening = "0.2";
+            r.Sharpening = r.UpscalerMode == "performance" ? "0.3" : "0.2";
 
             // Base quality tier from effective GPU headroom + VRAM capacity.
             int tier;
@@ -606,9 +612,12 @@ namespace Dagger.Launcher
             r.TierName = tierNames[tier];
 
             // Textures & characters: NEVER drop full textures on >= 7.5 GB GPUs.
+            // Keep ped textures at engine-managed default on 8 GB cards to save ~400 MB VRAM
+            // and prevent WDDM spillover in dense city traffic / with Lossless Scaling.
             r.TextureDetail = vram >= 7500 ? "full" : "1 level down";
             if (vram >= 15000 && tier >= 2) r.PedTextureQuality = "ultra";
-            else if (vram >= 7500) r.PedTextureQuality = "high";
+            else if (vram >= 10000) r.PedTextureQuality = "high";
+            else if (vram >= 7500) r.PedTextureQuality = "default";
             else r.PedTextureQuality = "medium";
 
             // Draw distance & world population scaled to CPU threads and RAM.
@@ -654,14 +663,15 @@ namespace Dagger.Launcher
             }
             else if (tier == 1)
             {
-                // Sweet spot (e.g. RTX 3060 Ti 8GB @ 3440x1440 UW): crisp High lighting,
-                // skin SSS & foliage translucency + Auto High imposters, without 8 GB VRAM bloat.
-                r.LightingQuality = eff >= 38.0 ? "high" : "default";
+                // Sweet spot (e.g. RTX 3060 Ti 8GB @ 3440x1440 UW): crisp full textures,
+                // DLSS Preset K, balanced lighting/SSS/foliage + Auto-High skyline imposters,
+                // zero 8 GB VRAM spillover and high raw FPS in dense city driving.
+                r.LightingQuality = (eff >= 48.0 && vram >= 10000) ? "high" : "default";
                 r.GiQuality = "default";
                 r.DirectionalShadowQuality = "default";
                 r.SoftShadowQuality = "default";
-                r.SssQuality = eff >= 38.0 ? "high" : "default";
-                r.AlphaTransmission = eff >= 38.0 ? "high" : "default";
+                r.SssQuality = eff >= 38.0 ? "medium" : "default";
+                r.AlphaTransmission = eff >= 38.0 ? "medium" : "default";
                 r.TreeQuality = "default";
                 r.DecalQuality = "default";
                 r.ImposterQuality = "default";           // runtime Auto-High

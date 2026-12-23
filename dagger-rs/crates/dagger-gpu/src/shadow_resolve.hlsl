@@ -53,7 +53,7 @@ uint classifyDetail(int2 p, float c, float lo, float hi) {
         // 1D repeating vertical wood slats, blinds, or road cracks are NEVER striped!
         float energy2d = revMin * 0.55 + revMax * 0.45;
         float edgeOsc = smoothstep(1.35, 3.8, revMax) * smoothstep(0.35, 0.90, revMin) * smoothstep(0.035, 0.12, span);
-        float noise = max(smoothstep(0.45, 2.5, energy2d), edgeOsc) * smoothstep(0.019, 0.065, span);
+        float noise = max(smoothstep(0.32, 2.1, energy2d), edgeOsc) * smoothstep(0.019, 0.065, span);
         float edge = saturate(length(gradient) / (max(span, 0.065) * 5.0));
 
         // Detect runs through the centre. Requiring support two samples out
@@ -186,7 +186,9 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 
         }
         float guide = center.y;
         float edge = float(z >> 24u) / 127.0;
-        float scale = lerp(2.0, 4.5, edge);
+        // Keep hard shadow silhouettes crisp while softening noisy 2D penumbra corners
+        // (such as under vehicle bumpers) so checkerboard fringes don't survive.
+        float scale = lerp(1.90, lerp(4.5, 3.3, smoothstep(0.25, 0.70, confidence)), edge);
         float sum = 0.0, weights = 0.0;
         [unroll] for (int y = 0; y < 5; ++y) {
             float ky = kernel5[y];

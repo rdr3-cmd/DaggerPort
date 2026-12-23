@@ -226,6 +226,122 @@ pub mod conv {
         })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn fft_butterfly_block_avx2(
+        are: &mut [f32],
+        aim: &mut [f32],
+        bre: &mut [f32],
+        bim: &mut [f32],
+        wr: &[f32],
+        wi: &[f32],
+    ) {
+        use std::arch::x86_64::*;
+        let len = are
+            .len()
+            .min(aim.len())
+            .min(bre.len())
+            .min(bim.len())
+            .min(wr.len())
+            .min(wi.len());
+        let mut k = 0usize;
+        while k + 8 <= len {
+            unsafe {
+                let ar = _mm256_loadu_ps(are.as_ptr().add(k));
+                let ai = _mm256_loadu_ps(aim.as_ptr().add(k));
+                let br = _mm256_loadu_ps(bre.as_ptr().add(k));
+                let bi = _mm256_loadu_ps(bim.as_ptr().add(k));
+                let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+                let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+                // tr = br * cr - bi * ci; ti = br * ci + bi * cr
+                let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                _mm256_storeu_ps(are.as_mut_ptr().add(k), _mm256_add_ps(ar, tr));
+                _mm256_storeu_ps(aim.as_mut_ptr().add(k), _mm256_add_ps(ai, ti));
+                _mm256_storeu_ps(bre.as_mut_ptr().add(k), _mm256_sub_ps(ar, tr));
+                _mm256_storeu_ps(bim.as_mut_ptr().add(k), _mm256_sub_ps(ai, ti));
+            }
+            k += 8;
+        }
+        while k < len {
+            let (ar, ai) = (are[k], aim[k]);
+            let (br, bi) = (bre[k], bim[k]);
+            let (cr, ci) = (wr[k], wi[k]);
+            let tr = br * cr - bi * ci;
+            let ti = br * ci + bi * cr;
+            are[k] = ar + tr;
+            aim[k] = ai + ti;
+            bre[k] = ar - tr;
+            bim[k] = ai - ti;
+            k += 1;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2", enable = "fma")]
+    unsafe fn mac_partition_avx2(
+        acc_re: &mut [f32],
+        acc_im: &mut [f32],
+        xr: &[f32],
+        xi: &[f32],
+        ir_p: &[f32],
+        ii_p: &[f32],
+    ) {
+        use std::arch::x86_64::*;
+        let len = acc_re
+            .len()
+            .min(acc_im.len())
+            .min(xr.len())
+            .min(xi.len())
+            .min(ir_p.len())
+            .min(ii_p.len());
+        let mut b = 0usize;
+        while b + 8 <= len {
+            unsafe {
+                let ar = _mm256_loadu_ps(acc_re.as_ptr().add(b));
+                let ai = _mm256_loadu_ps(acc_im.as_ptr().add(b));
+                let vxr = _mm256_loadu_ps(xr.as_ptr().add(b));
+                let vxi = _mm256_loadu_ps(xi.as_ptr().add(b));
+                let vir = _mm256_loadu_ps(ir_p.as_ptr().add(b));
+                let vii = _mm256_loadu_ps(ii_p.as_ptr().add(b));
+                // acc_re += xr * ir - xi * ii; acc_im += xr * ii + xi * ir
+                let nr = _mm256_fnmadd_ps(vxi, vii, _mm256_fmadd_ps(vxr, vir, ar));
+                let ni = _mm256_fmadd_ps(vxi, vir, _mm256_fmadd_ps(vxr, vii, ai));
+                _mm256_storeu_ps(acc_re.as_mut_ptr().add(b), nr);
+                _mm256_storeu_ps(acc_im.as_mut_ptr().add(b), ni);
+            }
+            b += 8;
+        }
+        while b < len {
+            let (xr_v, xi_v, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
+            acc_re[b] += xr_v * ir_v - xi_v * ii_v;
+            acc_im[b] += xr_v * ii_v + xi_v * ir_v;
+            b += 1;
+        }
+    }
+
+    #[inline]
+    fn has_avx2_fma() -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static HAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            match HAS.load(std::sync::atomic::Ordering::Relaxed) {
+                2 => true,
+                1 => false,
+                _ => {
+                    let yes = std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma");
+                    HAS.store(if yes { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                    yes
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
     #[inline(always)]
     fn fft_butterfly_block(
         are: &mut [f32],
@@ -235,6 +351,12 @@ pub mod conv {
         wr: &[f32],
         wi: &[f32],
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if are.len() >= 8 && has_avx2_fma() {
+            // SAFETY: CPU feature detection confirmed AVX2 + FMA.
+            unsafe { fft_butterfly_block_avx2(are, aim, bre, bim, wr, wi) };
+            return;
+        }
         let len = are
             .len()
             .min(aim.len())
@@ -378,6 +500,7 @@ pub mod conv {
             let acc_im = &mut self.fft_im[..BLOCK];
             acc_re.fill(0.0);
             acc_im.fill(0.0);
+            let use_avx2 = has_avx2_fma();
             for (rr, ri, ir, ii) in [
                 (ring_re_first, ring_im_first, ir_re_first, ir_im_first),
                 (ring_re_second, ring_im_second, ir_re_second, ir_im_second),
@@ -389,6 +512,12 @@ pub mod conv {
                     .zip(ir.chunks_exact(BLOCK))
                     .zip(ii.chunks_exact(BLOCK))
                 {
+                    #[cfg(target_arch = "x86_64")]
+                    if use_avx2 {
+                        // SAFETY: CPU feature detection confirmed AVX2 + FMA.
+                        unsafe { mac_partition_avx2(acc_re, acc_im, xr, xi, ir_p, ii_p) };
+                        continue;
+                    }
                     for b in 0..BLOCK {
                         let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
                         acc_re[b] += xr * ir_v - xi * ii_v;

@@ -1,10 +1,14 @@
-//! Post-processing shader-strip pass for DaggerPort: strips optional screen-effect
-//! instructions from translated console shader programs when disabled in settings.
-//! Programs matched by a hash rule ([`super::by_hash`]) are left untouched so hash-based
-//! overrides remain intact, and strip state unwinds cleanly after each translation.
+//! Ported from Darner (crates/darner-shader/src/emit/postfx.rs, GPL-3.0, TrustNo1,
+//! git.gtahub.st/trustno1/Darner, release v2026.12.04.01). Darner ported it from VIda
+//! (`victory-shader`'s `emit`), the vignette from a VIctory-MTrv0-Ultra build (2026-11-29), per
+//! Darner's notes, and the gradient after ZiZc3's VI-Patch "No Dark Edges". The matchers are
+//! Darner's, shape for shape and constant for constant; its whole-screen overlay strip is not
+//! ported. dagger's own additions: a program a code rule by hash applies to ([`super::by_hash`])
+//! is left as it is (the rule is keyed by the code as stored, which a strip would change), and
+//! the strips are put back when the translation unwinds.
 //!
 //! The screen effects left out at the settings' request (each kept unless asked): the
-//! composite's vignette (`vignette`, `DAGGER_VIGNETTE=0`), the screen gradient
+//! composite's vignette (the `F10` `vignette` row, `DAGGER_VIGNETTE=0`), the screen gradient
 //! behind the dark screen edges (`dark_edges`, `DAGGER_DARK_EDGES=0`; in the composite and in the
 //! local-exposure grid's copy of it together), depth of field (`depth_of_field`,
 //! `DAGGER_DEPTH_OF_FIELD=0`: the circle of confusion each depth of field program works out is
@@ -110,7 +114,7 @@ fn vignette_branch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// The PostFX composite's screen gradient (the dark screen edges, `DAGGER_DARK_EDGES=0`,
 /// the timecycle's `postfx_grad_*`: at night its top is multiplied by 0.1
 /// and its bottom by 0.3, with a part the card works out from the picture;
-/// the "dark edges" DaggerPort takes away on the PS5). In
+/// the "dark edges" VI-Patch takes away on the PS5). In
 /// `PS_Composite*_97148495` a colour from top to bottom (constants from
 /// 0x290, sixteen dwords; lerps on the pixel's height, `v_fmac_f32 g, x,
 /// v5`) and one from left to right (from 0x2d0; lerps on its width, `...,
@@ -722,7 +726,7 @@ mod tests {
         let mut p = guarded(544, 83);
         let original = p.code.clone();
         apply(&mut p);
-
+        // (Darner's test asks for its overlay strip here; it is not ported)
         with_postfx_strips(GRADIENT, || apply(&mut p));
         with_postfx_strips(DOF, || apply(&mut p));
         assert_eq!(p.code, original);

@@ -322,31 +322,86 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    buf: u64,
+    avail: u32,
+    byte: usize,
 }
 
-impl Bits<'_> {
-    fn peek32(&self) -> u32 {
-        let mut v = 0u64;
-        let byte = self.pos / 8;
-        for i in 0..5 {
-            v = v << 8 | *self.data.get(byte + i).unwrap_or(&0) as u64;
-        }
-        (v << (24 + self.pos % 8) >> 32) as u32
+impl<'a> Bits<'a> {
+    #[inline]
+    fn new(data: &'a [u8], end: usize) -> Self {
+        let mut b = Self {
+            data,
+            pos: 0,
+            end,
+            buf: 0,
+            avail: 0,
+            byte: 0,
+        };
+        b.refill();
+        b
     }
 
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.avail <= 32 && self.byte + 4 <= self.data.len() {
+            let chunk = &self.data[self.byte..self.byte + 4];
+            let w = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            self.buf |= u64::from(w) << (32 - self.avail);
+            self.byte += 4;
+            self.avail += 32;
+            return;
+        }
+        while self.avail <= 56 && self.byte < self.data.len() {
+            self.buf |= u64::from(self.data[self.byte]) << (56 - self.avail);
+            self.byte += 1;
+            self.avail += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn peek32(&mut self) -> u32 {
+        if self.avail < 32 {
+            self.refill();
+        }
+        (self.buf >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn skip(&mut self, n: usize) {
+        self.pos += n;
+        if n <= self.avail as usize {
+            self.buf = if n == 64 { 0 } else { self.buf << n };
+            self.avail -= n as u32;
+        } else {
+            self.byte = self.pos >> 3;
+            self.buf = 0;
+            self.avail = 0;
+            self.refill();
+            let rem = (self.pos & 7) as u32;
+            if rem != 0 {
+                self.buf <<= rem;
+                self.avail = self.avail.saturating_sub(rem);
+            }
+        }
+    }
+
+    #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
         let v = self.peek32() >> (32 - n);
-        self.pos += n as usize;
+        self.skip(n as usize);
         v
     }
 
+    #[inline(always)]
     fn bit(&mut self) -> bool {
         self.read(1) != 0
     }
 
+    #[inline(always)]
     fn signed(&mut self, n: u32) -> i32 {
         ((self.read(n) << (32 - n)) as i32) >> (32 - n)
     }
@@ -450,7 +505,7 @@ impl Vlc {
             let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
             e = self.sub[base + idx];
         }
-        bits.pos += (e >> 24) as usize;
+        bits.skip((e >> 24) as usize);
         (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
     }
 }
@@ -924,11 +979,7 @@ impl Decoder {
     /// Decodes one frame (`frame.data`, `frame.bits`) and appends
     /// `FRAME_SAMPLES` interleaved samples per channel to `out`.
     pub fn decode(&mut self, data: &[u8], bits: usize, out: &mut Vec<i16>) -> Result<(), Error> {
-        let mut b = Bits {
-            data,
-            pos: 0,
-            end: bits,
-        };
+        let mut b = Bits::new(data, bits);
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
         if result.is_err() {
@@ -937,11 +988,12 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        push_pcm_i16(
+            self.channels,
+            &self.ch[0].out[..FRAME_SAMPLES],
+            &self.ch[1].out[..FRAME_SAMPLES],
+            out,
+        );
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -951,11 +1003,12 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        push_pcm_i16(
+            self.channels,
+            &self.ch[0].out[..FRAME_SAMPLES / 2],
+            &self.ch[1].out[..FRAME_SAMPLES / 2],
+            out,
+        );
         self.reset();
     }
 
@@ -1280,7 +1333,7 @@ impl Decoder {
                 let len = b.read(4);
                 fill = b.read(len) as usize + 1;
             }
-            b.pos += fill;
+            b.skip(fill);
         }
         if b.bit() {
             return Err(Error("reserved bit"));
@@ -1460,8 +1513,123 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+#[inline]
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+/// Bit-exact AVX2 conversion of 8 float samples to `i16` matching Rust's
+/// `(v * 32768.0).round().clamp(-32768.0, 32767.0) as i16` (round-half-away-from-zero,
+/// NaN -> 0, exact clamp to `[-32768, 32767]`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn f32x8_to_i32x8_exact(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let scale = _mm256_set1_ps(32768.0);
+    let lo = _mm256_set1_ps(-32768.0);
+    let hi = _mm256_set1_ps(32767.0);
+    let half = _mm256_set1_ps(0.5);
+    let zero = _mm256_setzero_ps();
+    let abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fff_ffff_u32 as i32));
+    let ones = _mm256_set1_epi32(1);
+
+    let scaled = _mm256_mul_ps(v, scale);
+    let valid = _mm256_cmp_ps(scaled, scaled, _CMP_ORD_Q);
+    let clean = _mm256_and_ps(scaled, valid);
+    let clamped = _mm256_min_ps(_mm256_max_ps(clean, lo), hi);
+    let trunc_i = _mm256_cvttps_epi32(clamped);
+    let trunc_f = _mm256_cvtepi32_ps(trunc_i);
+    let abs_frac = _mm256_sub_ps(_mm256_and_ps(clamped, abs_mask), _mm256_and_ps(trunc_f, abs_mask));
+    let ge_half = _mm256_castps_si256(_mm256_cmp_ps(abs_frac, half, _CMP_GE_OQ));
+    let is_neg = _mm256_castps_si256(_mm256_cmp_ps(clamped, zero, _CMP_LT_OQ));
+    let pos_bump = _mm256_and_si256(_mm256_andnot_si256(is_neg, ge_half), ones);
+    let neg_bump = _mm256_and_si256(is_neg, ge_half);
+    _mm256_add_epi32(_mm256_add_epi32(trunc_i, pos_bump), neg_bump)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn push_pcm_i16_avx2(channels: usize, ch0: &[f32], ch1: &[f32], out: &mut Vec<i16>) {
+    use std::arch::x86_64::*;
+    let n = ch0.len();
+    let base = out.len();
+    out.reserve(n * channels);
+    if channels == 1 {
+        let mut i = 0usize;
+        let dst = out.as_mut_ptr();
+        while i + 16 <= n {
+            unsafe {
+                let a = f32x8_to_i32x8_exact(_mm256_loadu_ps(ch0.as_ptr().add(i)));
+                let b = f32x8_to_i32x8_exact(_mm256_loadu_ps(ch0.as_ptr().add(i + 8)));
+                let packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(a, b), 0b11_01_10_00);
+                _mm256_storeu_si256(dst.add(base + i).cast(), packed);
+            }
+            i += 16;
+        }
+        // SAFETY: `i` elements were written directly into reserved capacity.
+        unsafe { out.set_len(base + i) };
+        while i < n {
+            out.push(to_i16(ch0[i]));
+            i += 1;
+        }
+    } else {
+        let mut i = 0usize;
+        let dst = out.as_mut_ptr();
+        while i + 8 <= n {
+            unsafe {
+                let l = f32x8_to_i32x8_exact(_mm256_loadu_ps(ch0.as_ptr().add(i)));
+                let r = f32x8_to_i32x8_exact(_mm256_loadu_ps(ch1.as_ptr().add(i)));
+                let packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(l, r), 0b11_01_10_00);
+                let l128 = _mm256_castsi256_si128(packed);
+                let r128 = _mm256_extracti128_si256(packed, 1);
+                let lo = _mm_unpacklo_epi16(l128, r128);
+                let hi = _mm_unpackhi_epi16(l128, r128);
+                _mm_storeu_si128(dst.add(base + i * 2).cast(), lo);
+                _mm_storeu_si128(dst.add(base + i * 2 + 8).cast(), hi);
+            }
+            i += 8;
+        }
+        // SAFETY: `i * 2` elements were written directly into reserved capacity.
+        unsafe { out.set_len(base + i * 2) };
+        while i < n {
+            out.push(to_i16(ch0[i]));
+            out.push(to_i16(ch1[i]));
+            i += 1;
+        }
+    }
+}
+
+fn push_pcm_i16(channels: usize, ch0: &[f32], ch1: &[f32], out: &mut Vec<i16>) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS_AVX2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        let avx2 = match HAS_AVX2.load(std::sync::atomic::Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let yes = std::arch::is_x86_feature_detected!("avx2");
+                HAS_AVX2.store(if yes { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+                yes
+            }
+        };
+        if avx2 && (channels == 1 || channels == 2) {
+            // SAFETY: CPU feature detection confirmed AVX2.
+            unsafe { push_pcm_i16_avx2(channels, ch0, ch1, out) };
+            return;
+        }
+    }
+    let n = ch0.len();
+    out.reserve(n * channels);
+    if channels == 1 {
+        for &s in ch0 {
+            out.push(to_i16(s));
+        }
+    } else {
+        for i in 0..n {
+            out.push(to_i16(ch0[i]));
+            out.push(to_i16(ch1[i]));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1517,5 +1685,75 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bits_64_reservoir_matches_bytewise_reads_and_large_skips() {
+        let data: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(73).wrapping_add(19)).collect();
+        let mut b = Bits::new(&data, data.len() * 8);
+        let mut expected_pos = 0usize;
+        let read_ref = |pos: usize, n: u32| -> u32 {
+            let mut v = 0u32;
+            for k in 0..n as usize {
+                let p = pos + k;
+                let bit = (data.get(p / 8).copied().unwrap_or(0) >> (7 - (p % 8))) & 1;
+                v = (v << 1) | u32::from(bit);
+            }
+            v
+        };
+        for &n in &[1u32, 3, 7, 15, 11, 24, 5, 16, 2, 13, 31, 4, 9] {
+            assert_eq!(b.read(n), read_ref(expected_pos, n), "mismatch at pos={expected_pos}, n={n}");
+            expected_pos += n as usize;
+        }
+        b.skip(93);
+        expected_pos += 93;
+        for &n in &[5u32, 17, 12, 8, 23, 6] {
+            assert_eq!(b.read(n), read_ref(expected_pos, n), "post-skip mismatch at pos={expected_pos}, n={n}");
+            expected_pos += n as usize;
+        }
+        assert_eq!(b.consumed(), expected_pos);
+    }
+
+    #[test]
+    fn simd_push_pcm_i16_is_bit_exact_with_scalar_to_i16() {
+        let mut samples = vec![
+            0.0f32,
+            -0.0,
+            0.5 / 32768.0,
+            -0.5 / 32768.0,
+            1.5 / 32768.0,
+            -1.5 / 32768.0,
+            0.49999997 / 32768.0,
+            -0.49999997 / 32768.0,
+            32766.5 / 32768.0,
+            32767.4 / 32768.0,
+            32767.6 / 32768.0,
+            -32767.5 / 32768.0,
+            -32768.5 / 32768.0,
+            1.0,
+            -1.0,
+            2.5,
+            -2.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for i in 0..256 {
+            let x = (i as f32 - 128.0) / 117.0;
+            samples.push(x);
+        }
+        let samples2: Vec<f32> = samples.iter().rev().copied().collect();
+        let mut mono_got = Vec::new();
+        push_pcm_i16(1, &samples, &samples2, &mut mono_got);
+        let mono_exp: Vec<i16> = samples.iter().copied().map(to_i16).collect();
+        assert_eq!(mono_got, mono_exp);
+        let mut stereo_got = Vec::new();
+        push_pcm_i16(2, &samples, &samples2, &mut stereo_got);
+        let mut stereo_exp = Vec::with_capacity(samples.len() * 2);
+        for i in 0..samples.len() {
+            stereo_exp.push(to_i16(samples[i]));
+            stereo_exp.push(to_i16(samples2[i]));
+        }
+        assert_eq!(stereo_got, stereo_exp);
     }
 }

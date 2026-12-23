@@ -507,6 +507,8 @@ pub(crate) struct Dispatched<'a> {
     pub vectors: This,
     /// Optional stabilized motion vectors texture (resting in ALL_SHADER_RESOURCE).
     pub vectors_override: Option<&'a ID3D12Resource>,
+    /// Optional spinning-wheel chaos mask (`R8_UNORM`, resting in ALL_SHADER_RESOURCE).
+    pub wheel_chaos: Option<&'a ID3D12Resource>,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -527,7 +529,9 @@ pub(crate) struct Dispatched<'a> {
 struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
+    wheel_chaos: Option<ID3D12Resource>,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    made_for_wheel: Option<D3D12_RESOURCE_DESC>,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -677,7 +681,11 @@ fn mismatched_idle_eviction_preserves_busy_and_matching_pairs() {
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all six are held by lists or presents, this frame skips generation.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(
+    depth: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    wheel: Option<&ID3D12Resource>,
+) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     // As the title's, less what only its own use needs: a copy is written
@@ -688,9 +696,12 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
+    let made_for_wheel = wheel.map(|w| like(describe(w).0));
     let mut pool = held(&COPIES);
     if compact_fg() {
-        let evicted = evict_mismatched_idle_slots(&mut pool, |pair| pair.made_for == made_for);
+        let evicted = evict_mismatched_idle_slots(&mut pool, |pair| {
+            pair.made_for == made_for && pair.made_for_wheel == made_for_wheel
+        });
         if evicted > 0 {
             tracing::debug!(
                 evicted,
@@ -707,7 +718,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
                 }
                 // Keep 2 matching idle spares so triple-buffered FSR FG 2x never
                 // hits synchronous CreateCommittedResource stalls during gameplay.
-                if pair.made_for == made_for && spares < 2 {
+                if pair.made_for == made_for && pair.made_for_wheel == made_for_wheel && spares < 2 {
                     spares += 1;
                     return true;
                 }
@@ -719,15 +730,23 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
             }
         }
     }
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
+    let replace = match copy_slot(&pool, |copies| {
+        copies.made_for == made_for && copies.made_for_wheel == made_for_wheel
+    })? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
+    let wheel_copy = match made_for_wheel.as_ref() {
+        Some(desc) => Some(texture(desc, INPUT_REST)?),
+        None => None,
+    };
     let made = Arc::new(InputCopies {
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
+        wheel_chaos: wheel_copy,
         made_for,
+        made_for_wheel,
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -765,7 +784,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
             }
         },
     };
-    let Some(copies) = input_copies(depth, vectors) else {
+    let Some(copies) = input_copies(depth, vectors, d.wheel_chaos) else {
         pending_input(title_list, None);
         return;
     };
@@ -778,35 +797,34 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
         crate::list::uses(list, d.vectors, COPY_SOURCE);
     }
     // SAFETY: an open host list; the title's textures are in shader-read state,
-    // our stabilized MV override rests in ALL_SRV, and our copies rest in INPUT_REST.
+    // our stabilized MV/wheel overrides rest in ALL_SRV, and our copies rest in INPUT_REST.
     list.flush_pending_barriers();
     unsafe {
+        let mut pre = Vec::with_capacity(5);
+        let mut post = Vec::with_capacity(5);
+        pre.push(transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+        pre.push(transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+        post.push(transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST));
+        post.push(transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST));
         if let Some(ov) = d.vectors_override {
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(ov, ALL_SRV, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            ]);
-            list.list.CopyResource(&copies.depth, depth);
-            list.list.CopyResource(&copies.vectors, ov);
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(ov, D3D12_RESOURCE_STATE_COPY_SOURCE, ALL_SRV),
-            ]);
+            pre.push(transition(ov, ALL_SRV, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            post.push(transition(ov, D3D12_RESOURCE_STATE_COPY_SOURCE, ALL_SRV));
             list.keep(ov);
-        } else {
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            ]);
-            list.list.CopyResource(&copies.depth, depth);
-            list.list.CopyResource(&copies.vectors, vectors);
-            list.list.ResourceBarrier(&[
-                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            ]);
         }
+        if let (Some(wc_src), Some(wc_dst)) = (d.wheel_chaos, copies.wheel_chaos.as_ref()) {
+            pre.push(transition(wc_dst, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST));
+            pre.push(transition(wc_src, ALL_SRV, D3D12_RESOURCE_STATE_COPY_SOURCE));
+            post.push(transition(wc_dst, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST));
+            post.push(transition(wc_src, D3D12_RESOURCE_STATE_COPY_SOURCE, ALL_SRV));
+            list.keep(wc_src);
+        }
+        list.list.ResourceBarrier(&pre);
+        list.list.CopyResource(&copies.depth, depth);
+        list.list.CopyResource(&copies.vectors, d.vectors_override.unwrap_or(vectors));
+        if let (Some(wc_src), Some(wc_dst)) = (d.wheel_chaos, copies.wheel_chaos.as_ref()) {
+            list.list.CopyResource(wc_dst, wc_src);
+        }
+        list.list.ResourceBarrier(&post);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -1595,6 +1613,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        crate::interpolation_guard::reset();
         false
     };
     if plain {
@@ -1646,6 +1665,7 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let earlier_view = p.earlier;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -1701,6 +1721,12 @@ pub(crate) fn present(
             list.ResourceBarrier(&after_copy);
             if let Some(feature) = &feature {
                 let [right, up, forward, position] = view.axes();
+                let cam_rot = earlier_view.map_or(1.0_f32, |prev| {
+                    let [pr, _, pf, _] = prev.axes();
+                    let df = (forward[0] * pf[0] + forward[1] * pf[1] + forward[2] * pf[2]).clamp(-1.0, 1.0);
+                    let dr = (right[0] * pr[0] + right[1] * pr[1] + right[2] * pr[2]).clamp(-1.0, 1.0);
+                    (1.0 - df.min(dr)).max(0.0).sqrt()
+                });
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: &inputs.copies.depth,
@@ -1722,10 +1748,16 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
+                if failure.is_none() {
+                    crate::car_debug::capture_fg_before(&host.device, list, &frame, cam_rot);
+                }
                 if failure.is_none() && generator == Generator::Fsr && each == 1
                     && inputs.depth_inverted && !inputs.vectors_at_output && !inputs.vectors_jittered
                 {
-                    interpolation.record(&host.device, list, &frame);
+                    interpolation.record(&host.device, list, &frame, cam_rot, inputs.copies.wheel_chaos.as_ref());
+                }
+                if failure.is_none() {
+                    crate::car_debug::capture_fg_after(&host.device, list, &frame);
                 }
                 let mut to_rest = Vec::with_capacity(1 + pictures.generated.len());
                 for g in &pictures.generated {
@@ -1774,6 +1806,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        crate::interpolation_guard::reset();
         p.show(host, Shown::Kept);
         return true;
     }
@@ -2228,6 +2261,9 @@ pub(crate) fn before_resize() -> MutexGuard<'static, ()> {
             p.wait();
         }
     }
+    crate::interpolation_guard::reset();
+    crate::svgf::reset();
+    crate::shadowfix::reset();
     let mut presenting = held(&PRESENTING);
     let screen = screen();
     let Some(p) = presenting.as_mut() else { return screen };

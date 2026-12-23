@@ -10,7 +10,7 @@
 //! The short form uses only operations whose result D3D fixes exactly:
 //! integer arithmetic, bit casts, `Round_ne` / `Round_z` (to an integer,
 //! exact by definition) and `fptoui` of an integer-valued float under 2^11.
-//! It needs no device feature beyond SM 6.6. (When DAGGER's `FAST_FP` path is
+//! It needs no device feature beyond SM 6.6. (When dagger's `FAST_FP` path is
 //! active, `Lower::f16_bits` keeps its 1-op `legacyF32ToF16` fast path.)
 //!
 //! Modes (unset, `1`, `on`: short exact form by default; `0`, `off`: 43-op emulation):

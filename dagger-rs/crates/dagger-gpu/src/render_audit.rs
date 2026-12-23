@@ -59,6 +59,16 @@ static DIRTY: AtomicBool = AtomicBool::new(false);
 static DROPPED_DRAWS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UNTRANSLATED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static NULL_VIEWS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MARKED_PRECOMPILE_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SAVING_CREATED: AtomicBool = AtomicBool::new(false);
+
+/// Records that a newly discovered in-world pipeline was marked for automatic
+/// pre-compilation and startup preload on subsequent launches.
+#[inline]
+pub(crate) fn note_marked_precompile() {
+    MARKED_PRECOMPILE_TOTAL.fetch_add(1, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Relaxed);
+}
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::new()))
@@ -133,6 +143,7 @@ pub(crate) fn maybe_flush() {
         format_json(
             counts,
             DROPPED_DRAWS_TOTAL.load(Ordering::Relaxed),
+            MARKED_PRECOMPILE_TOTAL.load(Ordering::Relaxed),
             UNTRANSLATED_TOTAL.load(Ordering::Relaxed),
             NULL_VIEWS_TOTAL.load(Ordering::Relaxed),
             &s.untranslated_shaders,
@@ -143,6 +154,17 @@ pub(crate) fn maybe_flush() {
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, snapshot.as_bytes()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+    // Periodically persist newly discovered in-world shaders & drawn pipelines
+    // asynchronously so Chapter 2/new-area pipelines are guaranteed to precompile
+    // automatically on the next launch even if the game exits unexpectedly.
+    if crate::pipeline::created::waiting() && !SAVING_CREATED.swap(true, Ordering::AcqRel) {
+        let _ = std::thread::Builder::new()
+            .name("dagger-shader-autosave".into())
+            .spawn(|| {
+                let _ = crate::pipeline::created::save();
+                SAVING_CREATED.store(false, Ordering::Release);
+            });
     }
 }
 
@@ -193,6 +215,7 @@ fn push_escaped(out: &mut String, s: &str) {
 fn format_json(
     counts: [u64; 4],
     dropped_draws: u64,
+    marked_precompile: u64,
     untranslated_total: u64,
     null_views_total: u64,
     shaders: &BTreeMap<ShaderKey, (u64, String)>,
@@ -206,6 +229,7 @@ fn format_json(
     let _ = writeln!(out, "    \"loaded_from_cache\": {},", counts[1]);
     let _ = writeln!(out, "    \"compiling_now\": {},", counts[2]);
     let _ = writeln!(out, "    \"queued\": {},", counts[3]);
+    let _ = writeln!(out, "    \"newly_marked_for_precompile\": {},", marked_precompile);
     let _ = writeln!(out, "    \"dropped_draws_total\": {}", dropped_draws);
     let _ = writeln!(out, "  }},");
     let _ = writeln!(out, "  \"untranslated_shaders_total\": {},", untranslated_total);
@@ -256,9 +280,10 @@ mod tests {
             ViewKey { kind: "uav_buffer", format: 0, stride_or_count: 16, reason: "off_element" },
             ViewEntry { count: 7, sample_offset_or_first: 24 },
         );
-        let json = format_json([12, 5800, 0, 0], 4, 3, 7, &shaders, &views);
+        let json = format_json([12, 5800, 0, 0], 4, 19, 3, 7, &shaders, &views);
         assert!(json.contains("\"schema\": \"dagger-render-coverage-v1\""));
         assert!(json.contains("\"loaded_from_cache\": 5800"));
+        assert!(json.contains("\"newly_marked_for_precompile\": 19"));
         assert!(json.contains("quote \\\"test\\\" \\\\ line\\nend"));
         assert!(json.contains("\"kind\": \"uav_buffer\""));
         assert!(json.contains("\"count\": 7"));

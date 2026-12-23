@@ -853,10 +853,47 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad, fallback)?;
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let mut dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
+        }
+        if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
+            let original = translation(ms, false, fallback)?;
+            if !original.replaced && !ms.container.is_empty() {
+                let linked = dagger_shader::emit::link_mesh(
+                    &ms.container,
+                    dxils[0].as_deref()?,
+                    dxils[1].as_deref()?,
+                    false,
+                );
+                match linked {
+                    Ok(None) => {}
+                    Ok(Some(mut linked)) => {
+                        let bytes = std::mem::take(&mut linked.dxil);
+                        if linked != original.host {
+                            return refuse("linked mesh binding ABI changed", shaders);
+                        }
+                        dxils[0] = Some(Arc::from(bytes));
+                        let (ps, _, masked) = stages[1];
+                        let pixel = translation(ps, masked, fallback)?;
+                        if !pixel.replaced && !ps.container.is_empty() {
+                            let mut compact = dagger_shader::emit::link_pixel(&ps.container, masked, false)
+                                .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed"))
+                                .ok()?;
+                            let bytes = std::mem::take(&mut compact.dxil);
+                            if compact != pixel.host {
+                                return refuse("linked pixel binding ABI changed", shaders);
+                            }
+                            dxils[1] = Some(Arc::from(bytes));
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(?shaders, %error, "mesh signature link failed");
+                        return None;
+                    }
+                }
+            }
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);

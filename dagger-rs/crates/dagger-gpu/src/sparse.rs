@@ -437,7 +437,13 @@ struct Op {
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let idle_us = if crate::cardmem::reclaiming() { 1_000_000 } else { IDLE_US };
+    let idle_us = if crate::cardmem::over_budget() {
+        500_000
+    } else if crate::cardmem::reclaiming() {
+        1_000_000
+    } else {
+        IDLE_US
+    };
     let now = if urgent {
         crate::host::now_us()
     } else {

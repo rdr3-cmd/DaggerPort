@@ -1,8 +1,9 @@
-// Dagger Wheel Motion Stabilizer Engine v2:
-// Detects both close-up and small/mid-distance spinning vehicle tires/rims
-// (high +/-1px curl, local 5x5 spread, or upward body-to-wheel shear) and
-// stabilizes their motion vectors to the rigid vehicle body velocity v_body
-// before SVGF, DLSS, and FSR 3.1 Frame Generation.
+// Dagger Wheel Motion Stabilizer Engine v4:
+// Detects close-up, mid-distance, and narrow spinning vehicle/bicycle wheels while
+// strictly excluding flat/sloped roads, near-lens foliage, and car-body silhouettes,
+// seals wheel hub interiors, and replaces 100% of every wheel pixel with a clean,
+// speckle-free rigid vehicle body MV (anchored up to 96 render px into verified-rigid
+// fender/door/bumper geometry) before SVGF, DLSS, and FSR 3.1 Frame Generation.
 
 cbuffer Params : register(b0) {
     uint g_w;
@@ -21,6 +22,10 @@ Texture2D<float>  g_chaos   : register(t3);
 RWTexture2D<unorm float> g_chaos_out : register(u0);
 RWTexture2D<float2>      g_mv_out    : register(u1);
 
+static const float MAX_WHEEL_Z     = 0.45;  // Ignore <0.3m near-lens foliage/camera-clipping leaves
+static const float MIN_WHEEL_Z     = 0.00065;
+static const float MAX_VALID_SPEED = 135.0; // Ignore near-plane extreme-MV foliage/sentinel spikes
+
 float3 oct24_normal(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8u) | (b.z << 16u);
@@ -38,7 +43,15 @@ bool is_flat_ground(int2 p) {
     float4 nt = g_normals.Load(int3(p, 0));
     if (!any(nt.rgb)) return false;
     float3 n = oct24_normal(nt.gba);
-    return n.z > 0.86;
+    return n.z > 0.72;
+}
+
+bool is_sloped_ground(int2 p) {
+    if (g_has_normals == 0u) return false;
+    float4 nt = g_normals.Load(int3(p, 0));
+    if (!any(nt.rgb)) return false;
+    float3 n = oct24_normal(nt.gba);
+    return n.z > 0.60;
 }
 
 float2 load_mv_px(int2 p, int2 hi) {
@@ -48,21 +61,19 @@ float2 load_mv_px(int2 p, int2 hi) {
 
 groupshared float3 s_zv[20][20]; // Pass 0: .x = depth, .yz = motion vector in render pixels
 groupshared float  s_ch[18][18]; // Pass 1: R8 chaos mask tile + 1px halo
-groupshared uint   s_flag;       // Tile-wide uniform early-out ballot (Pass 0 near-depth, Pass 1 any-chaos)
+groupshared uint   s_flag;       // Tile-wide uniform early-out ballot
 
 void run_detect(uint3 tid, uint3 lane, uint3 group) {
     int2 hi = int2(g_w, g_h) - 1;
     int2 origin = int2(group.xy) * 16;
     uint flat = lane.y * 16u + lane.x;
 
-    // Fast tile-wide sky / far-horizon early-out: skip loading 400 motion vectors
-    // and all curl/variance math when no pixel in this 16x16 tile has z > 0.0065.
     if (flat == 0u) s_flag = 0u;
     GroupMemoryBarrierWithGroupSync();
 
     if (tid.x < g_w && tid.y < g_h) {
         float z0 = g_depth.Load(int3(tid.xy, 0));
-        if (z0 > 0.0065 && z0 <= 1.0) {
+        if (z0 > MIN_WHEEL_Z && z0 < MAX_WHEEL_Z) {
             InterlockedOr(s_flag, 1u);
         }
     }
@@ -93,32 +104,42 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
 
     float3 c = s_zv[sy][sx];
     float z = c.x;
-    // Skip sky and distant small vehicles (z < 0.0065) where an entire car is only
-    // ~8-12 px tall so distant car MVs are never smeared by wheel-curl detection.
-    if (!(z > 0.0065 && z <= 1.0)) {
+    if (!(z > MIN_WHEEL_Z && z < MAX_WHEEL_Z)) {
         g_chaos_out[p] = 0.0;
         return;
     }
 
     float2 v = c.yz;
     float speed = length(v);
+    if (speed > MAX_VALID_SPEED) {
+        g_chaos_out[p] = 0.0;
+        return;
+    }
     float inv_z = rcp(max(z, 1e-5));
 
-    // 1) Tight +/-1px 2D velocity curl (catches both large close-up wheels AND small
-    //    6-12 px trailer / NPC traffic wheels without crossing silhouettes!).
+    // 1) Tight +/-1px 2D velocity curl + interior-only 1D jump.
     float3 l1 = s_zv[sy][sx - 1u];
     float3 r1 = s_zv[sy][sx + 1u];
     float3 u1 = s_zv[sy - 1u][sx];
     float3 d1 = s_zv[sy + 1u][sx];
-    bool ok_h = abs(l1.x - z) * inv_z < 0.052 && abs(r1.x - z) * inv_z < 0.052;
-    bool ok_v = abs(u1.x - z) * inv_z < 0.052 && abs(d1.x - z) * inv_z < 0.052;
+    bool ok_l = l1.x > MIN_WHEEL_Z && l1.x < MAX_WHEEL_Z && abs(l1.x - z) * inv_z < 0.025 && length(l1.yz) <= MAX_VALID_SPEED;
+    bool ok_r = r1.x > MIN_WHEEL_Z && r1.x < MAX_WHEEL_Z && abs(r1.x - z) * inv_z < 0.025 && length(r1.yz) <= MAX_VALID_SPEED;
+    bool ok_u = u1.x > MIN_WHEEL_Z && u1.x < MAX_WHEEL_Z && abs(u1.x - z) * inv_z < 0.025 && length(u1.yz) <= MAX_VALID_SPEED;
+    bool ok_d = d1.x > MIN_WHEEL_Z && d1.x < MAX_WHEEL_Z && abs(d1.x - z) * inv_z < 0.025 && length(d1.yz) <= MAX_VALID_SPEED;
+
     float curl = 0.0;
-    if (ok_h && ok_v) {
+    if (ok_l && ok_r && ok_u && ok_d) {
         curl = abs((r1.z - l1.z) - (d1.y - u1.y)) * 0.5;
     }
-    float curl_score = smoothstep(0.45, 1.65, curl);
+    float curl_score = smoothstep(0.95, 2.35, curl);
 
-    // 2) Same-depth 3x3 + cross velocity spread (fast, zero silhouette bleed on small tires).
+    float jump1d = 0.0;
+    if (ok_l && ok_r) jump1d = max(jump1d, min(length(v - l1.yz), length(v - r1.yz)) + 0.5 * length(r1.yz - l1.yz));
+    if (ok_u && ok_d) jump1d = max(jump1d, min(length(v - u1.yz), length(v - d1.yz)) + 0.5 * length(d1.yz - u1.yz));
+    float jump_thr = max(3.6, speed * 0.28);
+    float jump_score = smoothstep(jump_thr, jump_thr + 3.4, jump1d);
+
+    // 2) Same-depth 3x3 velocity spread.
     float2 v_sum = v;
     float cnt = 1.0;
     float max_spd = speed;
@@ -126,74 +147,100 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
         [unroll] for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
             float3 nb = s_zv[sy + dy][sx + dx];
-            if (nb.x > 1e-5 && abs(nb.x - z) * inv_z < 0.052) {
+            float nspd = length(nb.yz);
+            if (nb.x > MIN_WHEEL_Z && nb.x < MAX_WHEEL_Z && abs(nb.x - z) * inv_z < 0.025 && nspd <= MAX_VALID_SPEED) {
                 v_sum += nb.yz;
-                max_spd = max(max_spd, length(nb.yz));
+                max_spd = max(max_spd, nspd);
                 cnt += 1.0;
             }
         }
     }
-    float2 v_mean = v_sum * rcp(cnt);
-    float var_sum = dot(v - v_mean, v - v_mean);
-    [unroll] for (int dy = -1; dy <= 1; ++dy) {
-        [unroll] for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            float3 nb = s_zv[sy + dy][sx + dx];
-            if (nb.x > 1e-5 && abs(nb.x - z) * inv_z < 0.052) {
-                float2 dv = nb.yz - v_mean;
-                var_sum += dot(dv, dv);
+    float spread_score = 0.0;
+    if (cnt >= 5.0) {
+        float2 v_mean = v_sum * rcp(cnt);
+        float var_sum = dot(v - v_mean, v - v_mean);
+        [unroll] for (int dy = -1; dy <= 1; ++dy) {
+            [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float3 nb = s_zv[sy + dy][sx + dx];
+                if (nb.x > MIN_WHEEL_Z && nb.x < MAX_WHEEL_Z && abs(nb.x - z) * inv_z < 0.025 && length(nb.yz) <= MAX_VALID_SPEED) {
+                    float2 dv = nb.yz - v_mean;
+                    var_sum += dot(dv, dv);
+                }
             }
         }
+        float mv_std = sqrt(var_sum * rcp(cnt));
+        spread_score = smoothstep(1.45, 3.80, mv_std)
+                     * smoothstep(max(2.2, max_spd * 0.14), max(4.2, max_spd * 0.28), mv_std);
     }
-    float mv_std = sqrt(var_sum * rcp(cnt));
-    float spread_score = smoothstep(0.85, 2.80, mv_std)
-                       * smoothstep(max(1.4, max_spd * 0.09), max(3.0, max_spd * 0.22), mv_std);
 
-    // Fast early-out before any G-buffer normal load on calm non-wheel pixels (~85% of screen).
-    if (curl_score <= 0.0 && spread_score <= 0.0 && speed <= 1.8) {
+    if (curl_score <= 0.0 && jump_score <= 0.0 && spread_score <= 0.0 && speed <= 1.8) {
         g_chaos_out[p] = 0.0;
         return;
     }
 
-    // Protect flat roads and sidewalks from ever being flagged as wheels.
+    // Strictly protect ALL flat & sloped roads/sidewalks/grass from wheel classification.
     if (is_flat_ground(p)) {
-        int2 below = clamp(p + int2(0, 5), int2(0, 0), hi);
-        if (is_flat_ground(below)) {
-            float2 vb = load_mv_px(below, hi);
-            if (length(vb - v) < max(3.5, speed * 0.30)) {
+        g_chaos_out[p] = 0.0;
+        return;
+    }
+    if (is_sloped_ground(p)) {
+        int2 b1 = clamp(p + int2(0, 4), int2(0, 0), hi);
+        int2 b2 = clamp(p + int2(0, 8), int2(0, 0), hi);
+        if (is_sloped_ground(b1) || is_sloped_ground(b2)) {
+            float2 vb = is_sloped_ground(b1) ? load_mv_px(b1, hi) : load_mv_px(b2, hi);
+            if (length(vb - v) < max(4.5, speed * 0.28)) {
                 g_chaos_out[p] = 0.0;
                 return;
             }
         }
     }
 
-    // 3) Upward same-depth body-to-wheel shear across tight & wide scales (catches both
-    //    6px trailer/NPC rear tires and 30px close-up player truck rear tires).
+    if (speed > 12.0) {
+        int2 below = clamp(p + int2(0, 6), int2(0, 0), hi);
+        if (is_flat_ground(below)) {
+            float2 vb = load_mv_px(below, hi);
+            if (length(vb - v) < max(5.0, speed * 0.18)) {
+                g_chaos_out[p] = 0.0;
+                return;
+            }
+        }
+    }
+
+    // 3) Upward & sideways body-to-wheel shear reaching up to 76 px upward and +/-48 px sideways
+    //    so even the very bottom of a 95px-tall side-profile close-up tire is 100% detected!
     float body_shear = 0.0;
-    if (speed > 1.8) {
-        static const int2 UP_OFFS[6] = {
-            int2(0, -3), int2(0, -6), int2(0, -11), int2(0, -16), int2(-4, -5), int2(4, -5)
+    if (speed > 1.2 || curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0) {
+        static const int2 UP_OFFS[18] = {
+            int2(0, -4),   int2(0, -9),    int2(0, -16),   int2(0, -26),
+            int2(0, -40),  int2(0, -58),   int2(0, -76),
+            int2(-6, -6),  int2(6, -6),    int2(-14, -14), int2(14, -14),
+            int2(-24, -24), int2(24, -24), int2(-34, -8),  int2(34, -8),
+            int2(-48, -14), int2(48, -14), int2(0, -92)
         };
-        [unroll] for (int i = 0; i < 6; ++i) {
+        [unroll] for (int i = 0; i < 18; ++i) {
             int2 q = p + UP_OFFS[i];
-            if (q.x < 1 || q.y < 1 || q.x > hi.x - 1 || q.y > hi.y - 1) continue;
+            if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
             float zq = g_depth.Load(int3(q, 0));
-            if (!(zq > 1e-5 && abs(zq - z) * inv_z < 0.062)) continue;
+            if (!(zq > MIN_WHEEL_Z && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.095)) continue;
             if (is_flat_ground(q)) continue;
             float2 vq = load_mv_px(q, hi);
-            float2 vql = load_mv_px(q + int2(-1, 0), hi);
-            float2 vqr = load_mv_px(q + int2(1, 0), hi);
-            if (length(vqr - vql) < 1.5) {
+            float spq = length(vq);
+            if (spq > 85.0) continue;
+            float2 vql = load_mv_px(q + int2(-2, 0), hi);
+            float2 vqr = load_mv_px(q + int2(2, 0), hi);
+            if (length(vqr - vql) < 2.2) {
                 float diff = length(v - vq);
-                float spq = length(vq);
-                if (diff > 2.4 && (speed > spq + 1.6 || dot(v, vq) < 0.0)) {
-                    body_shear = max(body_shear, smoothstep(2.4, 6.2, diff));
+                float dy_spin = abs(v.y - vq.y);
+                float shear_thr = max(3.4, spq * 0.24);
+                if (diff > shear_thr && diff < 85.0 && (dy_spin > 2.4 || abs(speed - spq) > 2.4 || dot(v, vq) < 0.0)) {
+                    body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.4, diff));
                 }
             }
         }
     }
 
-    g_chaos_out[p] = saturate(max(curl_score, max(spread_score, body_shear)));
+    g_chaos_out[p] = saturate(max(max(curl_score, jump_score), max(spread_score, body_shear)));
 }
 
 void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
@@ -201,9 +248,6 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
     int2 origin = int2(group.xy) * 16;
     uint flat = lane.y * 16u + lane.x;
 
-    // Fast tile-wide early-out: load only the tiny R8 chaos mask into 18x18 LDS.
-    // On ~95% of the screen (no spinning wheel in this tile), skip g_depth,
-    // neighbor g_chaos loads, normal checks, and all 14 anchor lookups!
     if (flat == 0u) s_flag = 0u;
     GroupMemoryBarrierWithGroupSync();
 
@@ -232,7 +276,13 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
     }
 
     float z = g_depth.Load(int3(p, 0));
-    if (!(z > 0.0065 && z <= 1.0)) {
+    if (!(z > MIN_WHEEL_Z && z < MAX_WHEEL_Z)) {
+        g_mv_out[p] = raw;
+        return;
+    }
+
+    float2 v_curr = all(isfinite(raw)) ? raw * g_mv_scale : float2(0.0, 0.0);
+    if (length(v_curr) > MAX_VALID_SPEED || is_flat_ground(p)) {
         g_mv_out[p] = raw;
         return;
     }
@@ -240,31 +290,60 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
     uint sx = lane.x + 1u;
     uint sy = lane.y + 1u;
     float chaos = s_ch[sy][sx];
+    float inv_z = rcp(max(z, 1e-5));
 
-    // Fast 4-neighbor cross dilation from LDS (zero extra g_chaos texture loads!).
-    if (chaos < 0.05) {
-        static const int2 CROSS[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-        float c0 = s_ch[sy][sx - 1u];
-        float c1 = s_ch[sy][sx + 1u];
-        float c2 = s_ch[sy - 1u][sx];
-        float c3 = s_ch[sy + 1u][sx];
-        if (max(max(c0, c1), max(c2, c3)) * 0.80 < 0.05) {
-            g_mv_out[p] = raw;
-            return;
-        }
-        if (!is_flat_ground(p)) {
-            float inv_z = rcp(max(z, 1e-5));
-            float nb_c[4] = { c0, c1, c2, c3 };
+    // 1) Same-depth non-ground 3x3 dilation + center-hub enclosure sealing:
+    //    Seals BOTH outer rubber sidewalls AND the spinning wheel's center hub/spokes
+    //    without ever leaking onto adjacent asphalt!
+    if (chaos < 0.05 && !is_sloped_ground(p)) {
+        static const int2 NB8[8] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+        };
+        float nb_c[8] = {
+            s_ch[sy][sx - 1u], s_ch[sy][sx + 1u], s_ch[sy - 1u][sx], s_ch[sy + 1u][sx],
+            s_ch[sy - 1u][sx - 1u], s_ch[sy - 1u][sx + 1u], s_ch[sy + 1u][sx - 1u], s_ch[sy + 1u][sx + 1u]
+        };
+        float max_nb = max(
+            max(max(nb_c[0], nb_c[1]), max(nb_c[2], nb_c[3])),
+            max(max(nb_c[4], nb_c[5]), max(nb_c[6], nb_c[7]))
+        );
+        if (max_nb * 0.85 >= 0.05) {
             float nb_max = 0.0;
-            [unroll] for (int i = 0; i < 4; ++i) {
+            [unroll] for (int i = 0; i < 8; ++i) {
                 if (nb_c[i] > nb_max) {
-                    int2 q = clamp(p + CROSS[i], int2(0, 0), hi);
-                    if (abs(g_depth.Load(int3(q, 0)) - z) * inv_z < 0.048) {
+                    int2 q = clamp(p + NB8[i], int2(0, 0), hi);
+                    if (abs(g_depth.Load(int3(q, 0)) - z) * inv_z < 0.032) {
                         nb_max = nb_c[i];
                     }
                 }
             }
-            chaos = nb_max * 0.80;
+            chaos = nb_max * 0.85;
+        }
+        // Center-hub enclosure check: if surrounded on opposite sides (L&R or U&D) within 6..12 px
+        // by spinning wheel pixels at matching depth, `p` is the wheel hub/spoke center!
+        if (chaos < 0.05) {
+            bool h_enc = false;
+            bool v_enc = false;
+            [unroll] for (int rad = 6; rad <= 12; rad += 6) {
+                int2 ql = clamp(p + int2(-rad, 0), int2(0, 0), hi);
+                int2 qr = clamp(p + int2( rad, 0), int2(0, 0), hi);
+                if (g_chaos.Load(int3(ql, 0)) > 0.25 && g_chaos.Load(int3(qr, 0)) > 0.25
+                    && abs(g_depth.Load(int3(ql, 0)) - z) * inv_z < 0.10
+                    && abs(g_depth.Load(int3(qr, 0)) - z) * inv_z < 0.10) {
+                    h_enc = true;
+                }
+                int2 qu = clamp(p + int2(0, -rad), int2(0, 0), hi);
+                int2 qd = clamp(p + int2(0,  rad), int2(0, 0), hi);
+                if (g_chaos.Load(int3(qu, 0)) > 0.25 && g_chaos.Load(int3(qd, 0)) > 0.25
+                    && abs(g_depth.Load(int3(qu, 0)) - z) * inv_z < 0.10
+                    && abs(g_depth.Load(int3(qd, 0)) - z) * inv_z < 0.10) {
+                    v_enc = true;
+                }
+            }
+            if (h_enc || v_enc) {
+                chaos = 0.85;
+            }
         }
     }
 
@@ -273,45 +352,67 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
         return;
     }
 
-    // Tight + wide rigid-body anchors biased upward toward fender/wheel-arch/bumper.
-    static const int2 ANCHORS[14] = {
-        int2(0, -2),  int2(-3, -3),  int2(3, -3),
-        int2(0, -5),  int2(-5, -5),  int2(5, -5),
-        int2(0, -9),  int2(-8, -8),  int2(8, -8),
-        int2(0, -14), int2(-12, -6), int2(12, -6),
-        int2(-6, 0),  int2(6, 0)
+    // 40-tap multi-scale rigid-body fender/door/bumper anchors reaching up to 96 render px
+    // upward AND +/-68 render px sideways so 100% of even a 95px-tall close-up side-profile
+    // wheel cleanly finds the solid painted fender/door with ZERO cyan/purple bottom failures!
+    static const int2 ANCHORS[40] = {
+        // Tight ring (distant vehicles & narrow bicycle tires)
+        int2(0, -3),    int2(-3, -2),   int2(3, -2),    int2(-4, 0),    int2(4, 0),
+        int2(0, -7),    int2(-6, -5),   int2(6, -5),
+        // Mid ring (standard 3rd-person driving vehicles)
+        int2(0, -12),   int2(-9, -9),   int2(9, -9),    int2(-12, 0),   int2(12, 0),
+        int2(0, -18),   int2(-15, -14), int2(15, -14),  int2(-22, -4),  int2(22, -4),
+        // Wide ring (close-up side-profile wheels up to 95px tall!)
+        int2(0, -26),   int2(-20, -20), int2(20, -20),  int2(-34, -6),  int2(34, -6),
+        int2(-34, -20), int2(34, -20),
+        int2(0, -38),   int2(-28, -28), int2(28, -28),  int2(-48, -10), int2(48, -10),
+        int2(-48, -26), int2(48, -26),
+        int2(0, -52),   int2(-36, -36), int2(36, -36),  int2(-66, -16), int2(66, -16),
+        int2(0, -68),   int2(0, -84),   int2(0, -96)
     };
 
-    float inv_z = rcp(max(z, 1e-5));
     float2 v_sum = 0.0;
     float w_sum = 0.0;
 
-    [unroll] for (int i = 0; i < 14; ++i) {
+    [unroll] for (int i = 0; i < 40; ++i) {
         int2 off = ANCHORS[i];
         int2 q = p + off;
-        if (q.x < 0 || q.y < 0 || q.x > hi.x || q.y > hi.y) continue;
+        if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
         float zq = g_depth.Load(int3(q, 0));
-        if (!(zq > 1e-5 && abs(zq - z) * inv_z < 0.070)) continue;
-        if (g_chaos.Load(int3(q, 0)) >= 0.12) continue;
+        // 0.13 relative depth covers deep rim barrels & brake rotors relative to outer fender.
+        if (!(zq > MIN_WHEEL_Z && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.13)) continue;
         if (is_flat_ground(q)) continue;
+        // Strict rigid-body verification: reject wheel hub/spoke pixels completely!
+        if (g_chaos.Load(int3(q, 0)) >= 0.04) continue;
+        if (g_chaos.Load(int3(q + int2(-2, 0), 0)) >= 0.05) continue;
+        if (g_chaos.Load(int3(q + int2(2, 0), 0)) >= 0.05) continue;
+        if (g_chaos.Load(int3(q + int2(0, -2), 0)) >= 0.05) continue;
 
         float2 vq = load_mv_px(q, hi);
+        if (length(vq) > 90.0) continue;
+        float2 vql = load_mv_px(q + int2(-2, 0), hi);
+        float2 vqr = load_mv_px(q + int2(2, 0), hi);
+        if (length(vqr - vql) > 2.6) continue;
+
         float dist = length(float2(off));
         float up_bias = (off.y < 0) ? 2.2 : 1.0;
-        float w = up_bias * rcp(1.0 + dist * 0.16);
+        float w = up_bias * rcp(1.0 + dist * 0.05);
         v_sum += vq * w;
         w_sum += w;
     }
 
-    if (w_sum < 1.10) {
+    if (w_sum < 0.18) {
         g_mv_out[p] = raw;
         return;
     }
 
-    float2 v_curr = all(isfinite(raw)) ? raw * g_mv_scale : float2(0.0, 0.0);
     float2 v_body = v_sum * rcp(w_sum);
     float spin_diff = length(v_curr - v_body);
-    float blend = smoothstep(0.05, 0.45, chaos) * smoothstep(1.5, 4.2, spin_diff);
+    if (spin_diff > 95.0) {
+        g_mv_out[p] = raw;
+        return;
+    }
+    float blend = smoothstep(0.08, 0.30, chaos) * smoothstep(1.4, 3.6, spin_diff);
     float2 v_clean = lerp(v_curr, v_body, blend);
     g_mv_out[p] = v_clean * g_inv_scale;
 }

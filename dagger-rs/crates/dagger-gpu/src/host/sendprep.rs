@@ -14,7 +14,7 @@
 //! target a quarter, a quarter and a half of the batch's preparation weight.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -38,6 +38,20 @@ fn min_weight() -> u64 {
                 if logical <= 12 { 512 } else { 256 }
             })
     })
+}
+
+fn split_max_inflight() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("DAGGER_SEND_AS_PREPARED_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
+    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -121,7 +135,8 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+const BUSY: usize = 21;
+const N: usize = 22;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +467,14 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     add(CALLS, 1);
     if lists.len() < 2 {
         add(SMALL, 1);
+        return false;
+    }
+    let sent = host.signalled[queue].load(Acquire);
+    if !should_split(sent, split_max_inflight(), || {
+        // SAFETY: a plain query of the live host queue's fence.
+        unsafe { host.fences[queue].GetCompletedValue() }
+    }) {
+        add(BUSY, 1);
         return false;
     }
     let threshold = min_weight();

@@ -1149,7 +1149,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
-mod created;
+pub(crate) mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
@@ -1317,7 +1317,7 @@ mod shed_tests {
     use super::*;
     // Ported from DarlingLucia 03ad2d8 (DAGGER_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> dagger_shader::emit::HostShader {
-        dagger_shader::emit::HostShader { stage: dagger_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
+        dagger_shader::emit::HostShader { stage: dagger_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(), promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(), raw_uav_shift_base: 0, packed_shifts: false }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
         let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };

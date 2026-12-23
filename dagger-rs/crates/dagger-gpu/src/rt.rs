@@ -109,6 +109,8 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+mod prebuild;
+
 /// The pool's size, `DAGGER_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -160,6 +162,7 @@ const NONE: u32 = u32::MAX;
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
+    prebuild: Option<Box<prebuild::Memo>>,
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
@@ -289,6 +292,7 @@ fn make_ready() -> Option<Ready> {
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
+        prebuild: prebuild::Memo::configured(),
         device,
         decode,
         positions,
@@ -2288,9 +2292,23 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            if let Placement::Block(block, span) = placement {
-                job.block = Some(block);
-                job.span = span.map(|s| (s, need));
+            match placement {
+                Placement::Block(block, span) => {
+                    job.block = Some(block);
+                    job.span = span.map(|s| (s, need));
+                }
+                Placement::Slab => {
+                    // Non-updatable leased title BLAS spills qualify for wait-free
+                    // compaction on native NVIDIA just like rehydrated prebuilt BLASes.
+                    if compact_prebuilt_enabled()
+                        && !job.top
+                        && job.flags & 0x1 == 0
+                        && job.flags & ALLOW_COMPACTION == 0
+                    {
+                        job.flags |= ALLOW_COMPACTION;
+                        size_job(ready, &mut job);
+                    }
+                }
             }
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -2443,11 +2461,15 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
+    let auto_compact = compact_prebuilt_enabled();
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !0x20;
+            if auto_compact && !job.top && job.flags & 0x1 == 0 {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -2780,8 +2802,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Job);
 }
 
 thread_local! {
@@ -3051,9 +3072,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3460,6 +3479,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             false
         });
     }
+    // Compact previously built prebuilt/leased BLASes whose post-build compacted
+    // sizes are ready (wait-free) BEFORE snapshotting TLAS instance tables, only
+    // during quiet frames so loading and mechanic-shop transitions never hitch.
+    drain_prebuilt_compactions(l, &l4, jobs.len());
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array.
     type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
@@ -3745,6 +3768,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (slot, None, false)
             };
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
+            let queue_prebuilt_compact = compact_prebuilt_enabled()
+                && !job.top
+                && !updating
+                && flags & 0x1 == 0
+                && stored_compactable
+                && lease.is_some()
+                && compacted.is_some();
             put(
                 m,
                 job.dest,
@@ -3766,6 +3796,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updated,
                 },
             );
+            if queue_prebuilt_compact {
+                enqueue_prebuilt_compaction(job.dest, gpu);
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4094,6 +4127,274 @@ mod build_batch_tests {
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+// ---- wait-free prebuilt BLAS compaction (native NVIDIA) ----
+
+/// Candidate non-updatable leased BLAS waiting for its post-build compacted
+/// size qword to become non-zero after its build submission finishes.
+struct PrebuiltCompactCandidate {
+    dest: u64,
+    expected_gpu: u64,
+    queued_frame: u64,
+}
+
+static PREBUILT_COMPACT: Mutex<std::collections::VecDeque<PrebuiltCompactCandidate>> =
+    Mutex::new(std::collections::VecDeque::new());
+static PREBUILT_COMPACT_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PREBUILT_COMPACT_COUNT: AtomicU64 = AtomicU64::new(0);
+static PREBUILT_COMPACT_SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum wait-free prebuilt BLAS compactions emitted per quiet compaction tick
+/// so GPU compaction copies and `Live` table updates stay completely hitch-free.
+const PREBUILT_COMPACT_BATCH: usize = 8;
+/// Minimum frames to wait after recording before reading post-build qword
+/// (ensures build submissions have completely retired and loading bursts settled).
+const PREBUILT_COMPACT_MIN_FRAMES: u64 = 8;
+/// Minimum frame interval between compaction bursts (prevents rebuilding `Live`
+/// BLAS tables every single frame during streaming or interior transitions).
+const PREBUILT_COMPACT_CADENCE: u64 = 4;
+/// Skip compaction during startup loading frames (`frame < 30`) or heavy RT
+/// build bursts (`jobs_count > 8`, e.g. world entry or mechanic shop transitions).
+const PREBUILT_COMPACT_START_FRAME: u64 = 30;
+const PREBUILT_COMPACT_MAX_JOBS: usize = 8;
+/// Maximum frames to keep an unreadable candidate before dropping it.
+const PREBUILT_COMPACT_MAX_AGE: u64 = 600;
+/// Minimum saved bytes (aligned to 256 B) required to justify a compaction copy.
+const PREBUILT_COMPACT_MIN_SAVINGS: u64 = 1024;
+
+static LAST_PREBUILT_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// Whether wait-free prebuilt & non-updatable leased BLAS compaction is active.
+/// Default ON on native NVIDIA GPUs (`DAGGER_RT_COMPACT_PREBUILT=0` to disable).
+fn compact_prebuilt_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env_on = !matches!(
+            std::env::var("DAGGER_RT_COMPACT_PREBUILT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        );
+        let native_nvidia = host().is_some_and(|h| h.is_nvidia()) && !crate::host::on_wine();
+        let enabled = env_on && native_nvidia;
+        if enabled {
+            tracing::info!("host ray tracing: wait-free prebuilt BLAS compaction active (native NVIDIA)");
+        }
+        enabled
+    })
+}
+
+/// Pure eligibility test for wait-free prebuilt BLAS compaction savings.
+#[inline]
+fn prebuilt_compact_worthwhile(old_lease_len: u64, compacted_bytes: u64) -> bool {
+    if compacted_bytes == 0 {
+        return false;
+    }
+    let aligned = compacted_bytes.next_multiple_of(256);
+    old_lease_len.saturating_sub(aligned) >= PREBUILT_COMPACT_MIN_SAVINGS
+}
+
+fn enqueue_prebuilt_compaction(dest: u64, expected_gpu: u64) {
+    let mut q = PREBUILT_COMPACT.lock().unwrap_or_else(|e| e.into_inner());
+    // Bound queue memory on extreme streaming bursts.
+    if q.len() >= 8192 {
+        q.pop_front();
+    }
+    q.push_back(PrebuiltCompactCandidate {
+        dest,
+        expected_gpu,
+        queued_frame: crate::frame::current(),
+    });
+    PREBUILT_COMPACT_PENDING.store(true, Ordering::Release);
+}
+
+/// Pops up to [`PREBUILT_COMPACT_BATCH`] ready prebuilt BLASes whose GPU
+/// post-build compacted size is non-zero and compacts them into smaller
+/// [`Lease`]s on `l4` during quiet frames without ever stalling the CPU.
+fn drain_prebuilt_compactions(l: &HostList, l4: &ID3D12GraphicsCommandList4, jobs_count: usize) {
+    if !PREBUILT_COMPACT_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let now_frame = crate::frame::current();
+    if now_frame < PREBUILT_COMPACT_START_FRAME || jobs_count > PREBUILT_COMPACT_MAX_JOBS {
+        return;
+    }
+    let last_frame = LAST_PREBUILT_COMPACT_FRAME.load(Ordering::Relaxed);
+    if now_frame < last_frame.saturating_add(PREBUILT_COMPACT_CADENCE) {
+        return;
+    }
+    if LAST_PREBUILT_COMPACT_FRAME
+        .compare_exchange(last_frame, now_frame, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let mut work = Vec::with_capacity(PREBUILT_COMPACT_BATCH);
+    {
+        let mut q = PREBUILT_COMPACT.lock().unwrap_or_else(|e| e.into_inner());
+        while work.len() < PREBUILT_COMPACT_BATCH {
+            let Some(front) = q.front() else { break };
+            if now_frame < front.queued_frame.saturating_add(PREBUILT_COMPACT_MIN_FRAMES) {
+                break;
+            }
+            if let Some(item) = q.pop_front() {
+                work.push(item);
+            }
+        }
+        if q.is_empty() {
+            PREBUILT_COMPACT_PENDING.store(false, Ordering::Release);
+        }
+    }
+    if work.is_empty() {
+        return;
+    }
+
+    let mut defer_back = Vec::new();
+    let mut compact_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut compacted_now = 0u64;
+    let mut saved_now = 0u64;
+
+    for cand in work {
+        // Step 1: Wait-free read-lock inspection (never holds MAP write lock across Lease::take).
+        enum Action {
+            Skip,
+            Retry,
+            Compact(u64),
+        }
+        let action = {
+            let guard = map_read();
+            match guard.as_ref().and_then(|m| m.get(&cand.dest)) {
+                Some(s)
+                    if !s.top
+                        && !s.updatable
+                        && s.compactable
+                        && s.gpu == cand.expected_gpu
+                        && s.lease.is_some() =>
+                {
+                    match s.compacted_size() {
+                        Some(compacted_bytes) => {
+                            let old_len = s.lease.as_ref().map_or(s.size, |l| l.len);
+                            if prebuilt_compact_worthwhile(old_len, compacted_bytes) {
+                                Action::Compact(compacted_bytes)
+                            } else {
+                                Action::Skip
+                            }
+                        }
+                        None => {
+                            if now_frame.saturating_sub(cand.queued_frame) < PREBUILT_COMPACT_MAX_AGE {
+                                Action::Retry
+                            } else {
+                                Action::Skip
+                            }
+                        }
+                    }
+                }
+                _ => Action::Skip,
+            }
+        };
+
+        match action {
+            Action::Skip => continue,
+            Action::Retry => {
+                defer_back.push(cand);
+                continue;
+            }
+            Action::Compact(compacted_bytes) => {
+                let Some(new_lease) = Lease::take(compacted_bytes).map(Arc::new) else {
+                    continue;
+                };
+                // Step 2: Re-verify under MAP write lock and emit the GPU compaction copy.
+                let mut m_guard = map();
+                let Some(m) = m_guard.as_mut() else { continue };
+                let Some(s) = m.get(&cand.dest) else { continue };
+                if s.top
+                    || s.updatable
+                    || !s.compactable
+                    || s.gpu != cand.expected_gpu
+                    || s.lease.is_none()
+                {
+                    continue;
+                }
+                let old_lease = s.lease.clone().unwrap();
+                let old_resource = s.resource.clone();
+                let old_gpu = s.gpu;
+                let old_len = old_lease.len;
+                let new_resource = new_lease.resource.clone();
+                let new_gpu = new_lease.gpu;
+                let new_len = new_lease.len;
+                let updated = Structure {
+                    resource: new_resource.clone(),
+                    gpu: new_gpu,
+                    size: compacted_bytes,
+                    lease: Some(new_lease.clone()),
+                    span: None,
+                    top: false,
+                    updatable: false,
+                    build_flags: s.build_flags,
+                    geom_sig: s.geom_sig,
+                    holds: None,
+                    range: s.range.clone(),
+                    ranges: None,
+                    compactable: false,
+                    compacted: None,
+                    updated: None,
+                };
+                if compact_resources.is_empty() {
+                    l.flush_pending_barriers();
+                }
+                // SAFETY: `l4` is open, `old_gpu` is a completed BLAS built with ALLOW_COMPACTION,
+                // and `new_gpu` is a disjoint range of `new_lease` >= `compacted_bytes`.
+                unsafe {
+                    l4.CopyRaytracingAccelerationStructure(
+                        new_gpu,
+                        old_gpu,
+                        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                    );
+                }
+                l.keep(&old_resource);
+                l.keep(&new_resource);
+                l.hold(Box::new(old_lease));
+                l.hold(Box::new(new_lease));
+                collect_build_resource(&mut compact_resources, &new_resource);
+                #[cfg(feature = "diagnostics")]
+                with(&ENDED, |e| e.remove(&cand.dest));
+                m.insert(cand.dest, updated);
+                compacted_now += 1;
+                saved_now += old_len.saturating_sub(new_len);
+                C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
+                C[C_COMPACTED_FROM].fetch_add(old_len, Ordering::Relaxed);
+                C[C_COMPACTED_TO].fetch_add(new_len, Ordering::Relaxed);
+            }
+        }
+    }
+
+    if !compact_resources.is_empty() {
+        // Bump BOTTOMS once for the whole batch instead of per-BLAS so `live()`
+        // never churns intermediate snapshots mid-compaction.
+        BOTTOMS.fetch_add(1, Ordering::Release);
+        let barriers = uav_barriers_or_global(compact_resources.iter());
+        // SAFETY: `l4` is open and compacted destination slabs must be visible to
+        // subsequent TLAS builds on this list.
+        unsafe { l4.ResourceBarrier(&barriers) };
+        l.note_rt_write();
+        let total_count = PREBUILT_COMPACT_COUNT.fetch_add(compacted_now, Ordering::Relaxed) + compacted_now;
+        let total_saved = PREBUILT_COMPACT_SAVED.fetch_add(saved_now, Ordering::Relaxed) + saved_now;
+        if total_count == compacted_now || (total_count % 256) < compacted_now {
+            tracing::debug!(
+                compacted = total_count,
+                saved_mb = total_saved >> 20,
+                "host ray tracing: wait-free prebuilt BLAS compaction reclaimed VRAM"
+            );
+        }
+    }
+
+    if !defer_back.is_empty() {
+        let mut q = PREBUILT_COMPACT.lock().unwrap_or_else(|e| e.into_inner());
+        for cand in defer_back {
+            q.push_back(cand);
+        }
+        PREBUILT_COMPACT_PENDING.store(true, Ordering::Release);
+    }
+}
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.

@@ -1768,6 +1768,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth,
                     vectors,
                     vectors_override: None,
+                    wheel_chaos: None,
                     render,
                     upscale,
                     vectors_scale: scale,
@@ -1869,11 +1870,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             .map(|(depth, vectors)| crate::hdrfix::Guides { depth, vectors, scale });
         // Stabilize spinning-wheel rotational motion vectors to their rigid vehicle
         // body velocity before SVGF, DLSS, and FSR 3.1 Frame Generation.
-        let stabilized_mv = raw_guidance
+        let stabilized = raw_guidance
             .and_then(|g| crate::wheel_stabilizer::stabilize(list, state, g, render));
-        let eval_vectors = stabilized_mv.as_ref().map_or(vectors, Interface::as_raw);
+        let stabilized_mv = stabilized.as_ref().map(|s| &s.mv);
+        let wheel_chaos = stabilized.as_ref().map(|s| &s.chaos);
+        let eval_vectors = stabilized_mv.map_or(vectors, Interface::as_raw);
         let guidance = depth_res
-            .zip(stabilized_mv.as_ref().or(vector_res))
+            .zip(stabilized_mv.or(vector_res))
             .filter(|_| compatible)
             .map(|(depth, vectors)| crate::hdrfix::Guides { depth, vectors, scale });
         // Dedicated G-Buffer SVGF v2 fuses HDR NaN/negative/dropout/glint sanitization
@@ -1883,7 +1886,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let svgf_repaired = color_res
             .as_ref()
             .filter(|_| compatible)
-            .and_then(|c_res| crate::svgf::denoise(list, state, c_res, render, hdr, reset, guidance, reactive_res.as_ref()));
+            .and_then(|c_res| {
+                crate::svgf::denoise(
+                    list,
+                    state,
+                    c_res,
+                    render,
+                    hdr,
+                    reset,
+                    guidance,
+                    reactive_res.as_ref(),
+                    wheel_chaos,
+                    vector_res,
+                    jitter,
+                )
+            });
         let sanitized_color = svgf_repaired.or_else(|| {
             // When SVGF is active on gameplay frames, skip permanently allocating hdrfix's
             // separate 15 MB VRAM scratch pool on rare G-buffer-less menu/transition frames.
@@ -2042,7 +2059,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 &crate::dlssfg::Dispatched {
                     depth: title_depth,
                     vectors: title_vectors,
-                    vectors_override: stabilized_mv.as_ref(),
+                    vectors_override: stabilized_mv,
+                    wheel_chaos,
                     render,
                     upscale,
                     vectors_scale: scale,

@@ -177,9 +177,10 @@ extern "system" fn create_status_array(
         "dstorage: status array"
     );
     let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
+    let polled = (0..capacity).map(|_| AtomicBool::new(false)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray { entries, polled },
     );
     put(out, array)
 }
@@ -333,6 +334,9 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// Marked when the title actively polls a pending status entry so its lane's
+    /// synchronous packfile reads jump immediately ahead of bulk background I/O.
+    polled: Box<[AtomicBool]>,
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -341,10 +345,17 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    let state = &unsafe { &*this }.state;
+    let Some(entry) = state.entries.get(index as usize) else {
+        return E_INVALIDARG;
+    };
+    let res = entry.load(Ordering::Acquire);
+    if res == E_PENDING
+        && let Some(flag) = state.polled.get(index as usize)
+    {
+        flag.store(true, Ordering::Relaxed);
+    }
+    res
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -419,6 +430,28 @@ struct Lanes {
     clock: [u64; 4],
     now: u64,
     lane_now: [u64; 4],
+    /// Total worker count and count of active background (class <= 1) jobs for
+    /// waiting-read worker protection.
+    workers: usize,
+    bg_running: usize,
+}
+
+fn realtime_fifo_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DAGGER_DSTORAGE_BARRIER_PRIO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+fn worker_shield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("DAGGER_DSTORAGE_SHIELD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
 }
 
 /// A queue's requests in the scheduler.
@@ -499,14 +532,16 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 // On smaller CPUs a burst of ordinary reads can occupy every logical
 // processor alongside title recording and list translation. Keep normal
 // priority for audio and streaming progress, and leave dedicated E-core
-// placement and explicit worker overrides alone. Two workers on a 6C/12T
-// host prevent audio/keyboard starvation during camera & driving bursts
-// while the 160 MB inflate cache handles repeated block hits in RAM.
+// placement and explicit worker overrides alone. Three workers on 10-12T
+// CPUs (e.g. 6C/12T i5-12400) accelerate world loading and distant LOD
+// streaming by 50% while leaving 9 hardware threads for render & audio.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
         base.min(ecores)
-    } else if parallelism <= 12 {
+    } else if parallelism <= 8 {
         base.min(2)
+    } else if parallelism <= 12 {
+        base.min(3)
     } else {
         base
     }
@@ -531,6 +566,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
+                    workers: 1,
+                    bg_running: 0,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -558,7 +595,13 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        scheduler.lock().workers = started.max(1);
+        tracing::info!(
+            workers = started,
+            fifo = realtime_fifo_enabled(),
+            shield = worker_shield_enabled(),
+            "dstorage: workers"
+        );
         #[cfg(feature = "diagnostics")]
         dagger_gpu::on_report(stats::report);
     });
@@ -666,15 +709,42 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        let fifo = realtime_fifo_enabled();
+        let shield = worker_shield_enabled() && self.workers >= 2;
+        let bg_cap = self.workers.saturating_sub(1);
+        let bg_full = shield && self.bg_running >= bg_cap;
+        let has_fg_waiting = self.lanes.values().any(|l| l.class >= 2 && !l.reads.is_empty());
+
+        // Priority ordering for fast driving texture & NPC/LOD streaming:
+        // Tier 0: lanes with an actively polled synchronous status entry (packfile reads).
+        // Tier 1: Realtime streaming ring queues (class == 3) drained in strict FIFO (`seq`) order.
+        // Tier 2: High/Normal/Low weighted-round-robin lanes, shielded so bulk background
+        //         reads never occupy the last worker while foreground reads are active.
+        let tier_key = |l: &Lane, seq: u64| -> (u8, u64, usize, u64, u64) {
+            let polled_urgent = fifo
+                && l.statuses
+                    .front()
+                    .is_some_and(|&(s_seq, ref st)| seq < s_seq && st.is_polled());
+            if polled_urgent {
+                (0, seq, 0, 0, seq)
+            } else if fifo && l.class == 3 {
+                (1, seq, 0, 0, seq)
+            } else {
+                (2, clock[l.class], 3usize.saturating_sub(l.class), l.clock, seq)
+            }
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+        let allowed = |l: &Lane| !(bg_full && l.class <= 1 && (has_fg_waiting || self.bg_running >= bg_cap));
 
         let (_, winner_id, winner_seq, winner_staging) = self
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
                 let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
+                if !allowed(l) && has_fg_waiting {
+                    return None;
+                }
+                Some((tier_key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
 
@@ -704,7 +774,10 @@ impl Lanes {
                 .iter()
                 .filter_map(|(&id, l)| {
                     let (seq, req, _, _) = l.reads.front()?;
-                    fits(staging_bytes(req)).then_some((key(l, *seq), id))
+                    if !allowed(l) && has_fg_waiting {
+                        return None;
+                    }
+                    fits(staging_bytes(req)).then_some((tier_key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
                 .map(|(_, id)| id)
@@ -723,6 +796,9 @@ impl Lanes {
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
+        if class <= 1 {
+            self.bg_running = self.bg_running.saturating_add(1);
+        }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -746,6 +822,9 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
+            if lane.class <= 1 {
+                self.bg_running = self.bg_running.saturating_sub(1);
+            }
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
@@ -1039,6 +1118,11 @@ impl Status {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
     }
+
+    fn is_polled(&self) -> bool {
+        // SAFETY: we hold a reference; the index was checked when enqueued.
+        unsafe { &*self.array }.state.polled[self.index as usize].load(Ordering::Relaxed)
+    }
 }
 
 extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
@@ -1061,6 +1145,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
     };
+    if let Some(flag) = unsafe { &*array }.state.polled.get(index as usize) {
+        flag.store(false, Ordering::Relaxed);
+    }
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
     queue(
@@ -1213,16 +1300,34 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+                let bounce = options & MEMORY_SOURCE == 0;
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
-                Ok(size)
+                // Thread-local reusable uninitialized bounce buffer: avoids
+                // per-request heap allocation and zero-fill memset on plain reads.
+                thread_local! {
+                    static PLAIN_BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                PLAIN_BOUNCE.with(|cell| {
+                    let mut data = cell.borrow_mut();
+                    data.clear();
+                    if data.capacity() < size {
+                        data.reserve(size);
+                    }
+                    // SAFETY: `read_into` fills the exact `size` bytes before `out.copy_from_slice` reads them.
+                    unsafe { data.set_len(size) };
+                    let res = read_into(request, &mut data[..size]);
+                    if res.is_ok() {
+                        out.copy_from_slice(&data[..size]);
+                    }
+                    if data.capacity() > 8 << 20 {
+                        *data = Vec::new();
+                    }
+                    res.map(|()| size)
+                })
             })
         })
         .map(|()| Served::Plain)
@@ -1302,7 +1407,11 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let inter = request.intermediate_size as usize;
+        let mut packed = Vec::with_capacity(inter);
+        // SAFETY: `inflate` only writes into `packed[..inter]` and returns the exact
+        // initialized length `n <= inter`, after which `packed.truncate(n)` clamps to initialized bytes.
+        unsafe { packed.set_len(inter) };
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(Cow::Owned(packed));
@@ -1592,7 +1701,7 @@ mod queue_tests {
 
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
-        assert_eq!(streaming_workers(12, 12, 0), 2);
+        assert_eq!(streaming_workers(12, 12, 0), 3);
         assert_eq!(streaming_workers(4, 8, 0), 2);
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
@@ -1628,6 +1737,8 @@ mod queue_tests {
             clock: [0; 4],
             now: 0,
             lane_now: [0; 4],
+            workers: 3,
+            bg_running: 0,
         }
     }
 

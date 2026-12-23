@@ -213,7 +213,7 @@ pub(crate) mod check {
 
 /// `DAGGER_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn line(frames: f64) {
-    if !crate::bufobj::direct_wanted() {
+    if !crate::bufobj::direct_wanted() && !super::object_direct_active() {
         return;
     }
     #[cfg(feature = "diagnostics")]

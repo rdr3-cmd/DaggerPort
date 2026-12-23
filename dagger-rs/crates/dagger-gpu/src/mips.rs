@@ -347,6 +347,41 @@ struct Name {
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline. A volume uses slice 0.
+type PieceMasks = smallvec::SmallVec<[u16; 4]>;
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        let slice = slice as usize;
+        if slice >= done.len() {
+            done.resize(slice + 1, 0);
+        }
+        done[slice] |= bit;
+    }
+}
+
+// The title can request a range extending past the layout. In particular,
+// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
 struct Change {
     /// Its number in the handle's changes.
     id: u64,
@@ -362,8 +397,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// One mask per slice, with a bit set for each detiled mip level.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -737,7 +772,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -1265,7 +1300,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        let layout = shape.layout();
+        let slices = if layout.desc.dimension == dagger_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        mark_pieces(&mut c.done, d.done.into_iter().filter(|&(_, slice)| slice < slices));
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1782,10 +1819,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == dagger_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -2178,17 +2212,24 @@ pub(crate) fn submission() {
 
 /// The most bytes and textures moved at one look (smoothly paced so
 /// background compaction never stalls `prep_send_ms` or GPU copy queues).
-const COMPACT_MOST_BYTES: u64 = 4 << 20;
-const COMPACT_MOST_TEXTURES: usize = 4;
+const COMPACT_MOST_BYTES: u64 = 2 << 20;
+const COMPACT_MOST_TEXTURES: usize = 2;
+/// Proactive per-pass budget between target and budget (`used > target`):
+/// drains fragmented D3D12MA slack before VRAM crosses into DXGI spillover
+/// or triggers level-2/3 distant texture thinning.
+const COMPACT_CARD_OVER_BYTES: u64 = 6 << 20;
+const COMPACT_CARD_OVER_TEXTURES: usize = 6;
 /// Higher per-pass budget only while actively exceeding the DXGI hardware VRAM
-/// budget (`used > budget`), smoothly draining stranded D3D12MA heaps without
-/// spiking `prep_send_ms` or stalling the GPU copy queue.
-const COMPACT_OVER_BYTES: u64 = 8 << 20;
-const COMPACT_OVER_TEXTURES: usize = 6;
+/// budget (`used > budget`), draining stranded D3D12MA heaps quickly enough to
+/// clear PCIe spillover without stalling the GPU copy queue.
+const COMPACT_OVER_BYTES: u64 = 16 << 20;
+const COMPACT_OVER_TEXTURES: usize = 10;
 /// The most sparse heaps looked at, and what a heap holds at most to be one
-/// (thousandths of its size).
+/// (thousandths of its size). Under active DXGI spillover (`over_budget`), widen
+/// to 680 (<68% full) so half-full heaps also pack down cleanly.
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
+const SPARSE_OVER_MILLI: u64 = 680;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
@@ -2242,7 +2283,9 @@ fn check_compaction() {
     let figures = card_figs.map(|f| (f.used, f.target()));
     let over_budget = card_figs.is_some_and(|f| f.used > f.budget);
     let tight = crate::cardmem::tight_budget();
-    let margin = if tight { 384 << 20 } else { 256 << 20 };
+    // Stay below target smoothly without running compaction passes while still
+    // hundreds of MB under the DXGI budget during heavy city driving.
+    let margin = if tight { 256 << 20 } else { 192 << 20 };
     let Some(card_over) = compaction_pressure_margin(figures, always, margin) else { return };
     // Always honor cooldown even when `card_over` is true: running full slot
     // scans + D3D12MA relocations on every single frame spams `prep_send_ms`
@@ -2266,7 +2309,8 @@ fn check_compaction() {
         }
         return;
     }
-    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    let sparse_milli = if over_budget { SPARSE_OVER_MILLI } else { SPARSE_MILLI };
+    let Some((sparse, free)) = crate::texheap::sparse(sparse_milli, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
         if !always {
             NEXT_SCAN.store(frame.saturating_add(45), Relaxed);
@@ -2278,7 +2322,7 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        let (did_work, hit_no_room) = compact(m, &sparse, over_budget);
+        let (did_work, hit_no_room) = compact(m, &sparse, card_over, over_budget);
         if !always {
             if hit_no_room || !did_work {
                 // Exponential backoff when fuller heaps have no room so we never
@@ -2294,9 +2338,11 @@ fn check_compaction() {
                 NEXT_SCAN.store(frame.saturating_add(cooldown), Relaxed);
             } else {
                 BACKOFF_SHIFT.store(0, Relaxed);
-                // Pace productive compaction passes smoothly (10 frames while
-                // actively over DXGI budget, 16 frames normally).
-                let pace = if over_budget { 10 } else { 16 };
+                // Pace productive compaction passes smoothly (6 frames while
+                // actively over DXGI budget, 12 frames between target and budget
+                // so D3D12MA slack clears proactively before spillover, 36 frames
+                // while safely below target).
+                let pace = if over_budget { 6 } else if card_over { 12 } else { 36 };
                 NEXT_SCAN.store(frame.saturating_add(pace), Relaxed);
             }
         }
@@ -2316,7 +2362,7 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     compaction_pressure_margin(figures, always, 256 << 20)
 }
 
-fn compact(m: &mut Mips, sparse: &[u64], over_budget: bool) -> (bool, bool) {
+fn compact(m: &mut Mips, sparse: &[u64], card_over: bool, over_budget: bool) -> (bool, bool) {
     let Some(host) = crate::host::host() else { return (false, false) };
     // Several thousand handles can share a handful of heaps. Preserve the
     // allocator's exact preference order without scanning 64 ids per slot.
@@ -2378,6 +2424,8 @@ fn compact(m: &mut Mips, sparse: &[u64], over_budget: bool) -> (bool, bool) {
     order.sort_by_key(|g| g.rank);
     let (max_textures, max_bytes) = if over_budget {
         (COMPACT_OVER_TEXTURES, COMPACT_OVER_BYTES)
+    } else if card_over {
+        (COMPACT_CARD_OVER_TEXTURES, COMPACT_CARD_OVER_BYTES)
     } else {
         (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
     };
@@ -3023,8 +3071,8 @@ thread_local! {
 }
 
 /// Uploaded levels can be read on the card after their command list
-/// is submitted. Apply the exchanges in order under one lock per batch
-/// , without deferring a mark past a later upload.
+/// is submitted. Apply the exchanges in order under one lock per batch,
+/// without deferring a mark past a later upload on the same handle.
 pub(crate) fn sent(handles: &[u64]) {
     if handles.is_empty() {
         return;

@@ -40,7 +40,13 @@ static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicU32 = AtomicU32::new(0);
 static HISTORY_PAIRS: AtomicU32 = AtomicU32::new(0);
 static FALLBACK: AtomicBool = AtomicBool::new(false);
+static RESET_PENDING: AtomicBool = AtomicBool::new(false);
 static MASK: Mutex<Option<Weak<HostTexture>>> = Mutex::new(None);
+
+/// Invalidates temporal sun-shadow history on the next frame (e.g. swapchain resize).
+pub(crate) fn reset() {
+    RESET_PENDING.store(true, Relaxed);
+}
 
 thread_local! {
     static RAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -415,6 +421,9 @@ struct Scratch {
     stamp: u16,
 }
 
+// SAFETY: D3D12 resources and `Weak<HostTexture>` are safe to release on the reaper thread.
+unsafe impl Send for Scratch {}
+
 impl Scratch {
     // The shader independently checks this sequence at every pixel. Missed,
     // reordered or discarded recordings cannot supply stale visibility.
@@ -423,8 +432,9 @@ impl Scratch {
             return (self.texture.clone(), 0);
         }
         let frame = crate::queue::presented();
-        let continuous = self.last_frame.checked_add(1) == Some(frame)
-            && self.owner.as_ptr() == Arc::as_ptr(mask);
+        let forced_reset = RESET_PENDING.swap(false, Relaxed);
+        let same_owner = self.owner.upgrade().is_some_and(|prev| Arc::ptr_eq(&prev, mask));
+        let continuous = !forced_reset && self.last_frame.checked_add(1) == Some(frame) && same_owner;
         let previous = if continuous { self.stamp } else { 0 };
         self.owner = Arc::downgrade(mask);
         self.last_frame = frame;
@@ -554,9 +564,12 @@ impl Pass {
         match (result, made) {
             (Ok(()), Some(t)) => {
                 crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &t);
-                let s = scratch.insert(Scratch {
+                if let Some(old) = scratch.replace(Scratch {
                     texture: t, owner: Weak::new(), last_frame: 0, stamp: 0,
-                });
+                }) {
+                    crate::host::drop_later(old);
+                }
+                let s = scratch.as_mut()?;
                 Some(s.acquire(mask, temporal))
             }
             (result, _) => {

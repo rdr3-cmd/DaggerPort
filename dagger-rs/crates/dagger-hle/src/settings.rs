@@ -677,6 +677,25 @@ fn distant_detail_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn series_x_opt_enabled() -> bool {
+    !std::env::var("DAGGER_SERIES_X_OPT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn is_series_x_opt_controlled(key: &str) -> bool {
+    matches!(
+        key,
+        "volumetrics_raymarch_resolution_unclamped"
+            | "ssro_sample_count"
+            | "deepsurface_quality"
+            | "tree_tessellation_enabled"
+            | "shadow_particle_shadows"
+            | "rt_lod_light_shadows"
+            | "map_msaa"
+    )
+}
+
 fn is_distant_default_controlled(key: &str) -> bool {
     matches!(
         key,
@@ -684,16 +703,24 @@ fn is_distant_default_controlled(key: &str) -> bool {
             | "texture_streaming_quality"
             | "max_tex_upgrades_per_frame"
             | "world_height_shadow_quality"
+            | "shadow_long_shadows"
             | "tree_quality"
             | "lod_scale"
+            | "tex_lod_scale_global"
+            | "tex_lod_scale_buildings"
+            | "tex_lod_scale_objects"
+            | "tex_lod_scale_lod"
+            | "hair_simulation_quality"
     )
 }
 
-/// Upgrades Series S's cramped distant-detail defaults (imposters, distant
-/// texture streaming/upgrades, heightmap shadows, distant trees, and gentle
-/// geometry LOD distance) ONLY when the user left each field at `default`.
-/// Near-zero FPS cost while keeping distant buildings, skyline, and trees
-/// cleanly loaded and sharp. Opt out with `DAGGER_DISTANT_DETAIL=0`.
+/// Upgrades cramped distant-detail defaults (imposters, distant texture
+/// streaming/upgrades, heightmap shadows, distant trees, hair simulation, and
+/// gentle geometry LOD distance on Series S) ONLY when the user left each
+/// field at `default`. On Series X with <=8 GB cards (`series_x && !high_vram`),
+/// preserves native Series X `lod_scale` / `tex_lod_scale_*` (which are already
+/// full console distance) to avoid adding 1,000+ redundant distant draw calls.
+/// Opt out with `DAGGER_DISTANT_DETAIL=0`.
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
@@ -702,6 +729,7 @@ unsafe fn apply_distant_defaults(
     opts: &[Opt],
     draw_scale: Option<f64>,
     high_vram: bool,
+    series_x: bool,
     first: bool,
     ours: &mut Vec<String>,
 ) {
@@ -714,25 +742,61 @@ unsafe fn apply_distant_defaults(
             continue;
         };
         let target = match o.def.key {
+            // Keep High (2) distant horizon imposters on both Series S and Series X
+            // so distant trees, skylines, and city silhouettes stay crisp and never look blurry!
             "imposter_quality" => (base < 2.0).then_some(2.0),
             "texture_streaming_quality" => {
-                // On 8 GB cards, forcing High expands the streaming residency ring by ~200 MB
-                // and triggers Level-2 mid-range mip popping; keep Medium on <10 GB, High on >=10 GB.
-                let want = if high_vram { 2.0 } else { 1.0 };
-                (base < want).then_some(want)
+                // On 8 GB cards (`!high_vram`), keep the title's balanced residency ring
+                // to avoid pushing dedicated VRAM past DXGI budget into PCIe spillover;
+                // upgrade to High on >=10 GB cards.
+                (high_vram && base < 2.0).then_some(2.0)
             }
-            "world_height_shadow_quality" => (base < 2.0).then_some(2.0),
+            "world_height_shadow_quality" => {
+                // High (2) distant heightmap shadows add crisp skyline depth & contrast
+                // across distant buildings and hills with near-zero GPU/VRAM cost.
+                (base < 2.0).then_some(2.0)
+            }
+            "shadow_long_shadows" => {
+                // Enable long sun/building shadows on Series S (or >=10 GB Series X); on
+                // Series X <=8 GB keep native off to avoid extra shadow-cascade draw calls.
+                ((!series_x || high_vram) && base < 1.0).then_some(1.0)
+            }
             "max_tex_upgrades_per_frame" => {
-                let want = if high_vram { 40.0 } else { 10.0 };
+                // 24/frame on 8 GB cards (4.8x console default 5/frame) keeps distant
+                // buildings, billboards, signs, and NPCs sharp & alive while driving.
+                let want = if high_vram { 40.0 } else { 24.0 };
                 (base < want).then_some(want)
             }
             "tree_quality" => {
-                let want = if high_vram { 2.0 } else { 1.0 };
-                (base < want).then_some(want)
+                // Keep balanced foliage density/overdraw on 8 GB cards; High on >=10 GB.
+                (high_vram && base < 2.0).then_some(2.0)
             }
-            "lod_scale" if high_vram && scale >= 1.0 && base > 0.0 => {
-                let boosted = (base * scale * 1.25).clamp(0.15, 2.5_f64.max(base * scale));
+            "lod_scale" if scale >= 1.0 && base > 0.0 => {
+                // Keep distant cities, vehicles, and props alive & detailed:
+                // +10% on Series X 8 GB, +18% on Series S 8 GB, +25% on >=10 GB.
+                let mult = if high_vram {
+                    1.25
+                } else if series_x {
+                    1.10
+                } else {
+                    1.18
+                };
+                let boosted = (base * scale * mult).clamp(0.15, 2.5_f64.max(base * scale));
                 (boosted > base * scale + 0.001).then_some(boosted)
+            }
+            "tex_lod_scale_global" | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_lod"
+                if scale >= 1.0 && base > 0.0 =>
+            {
+                // Sharpen mip selection for distant buildings, skyline, highway signs, and objects
+                // (+25% on 8 GB, +35% on >=10 GB) — ZERO extra CPU geometry draw calls!
+                let mult = if high_vram { 1.35 } else { 1.25 };
+                let boosted = (base * mult).clamp(0.25, 8.0_f64.max(base));
+                (boosted > base + 0.001).then_some(boosted)
+            }
+            "hair_simulation_quality" => {
+                // Ensure hair collision simulation (e.g. Lucia's hair against hoodie/collar)
+                // runs at least at High (2).
+                (base < 2.0).then_some(2.0)
             }
             _ => None,
         };
@@ -741,6 +805,55 @@ unsafe fn apply_distant_defaults(
             unsafe { put(block, o.def.target, val) };
             if first {
                 ours.push(format!("{} {} (auto distant; title {})", o.def.key, o.number(val), o.number(base)));
+            }
+        }
+    }
+}
+
+/// Series X 8 GB optimization profile: trims the heaviest GPU/RT-VRAM hogs
+/// (volumetric fog/lighting, RT BVH overhead, SSRO sample count, deep-surface
+/// deformation, particle shadows, distant RT light shadows, map MSAA) while
+/// keeping 100% of Series X's native lighting, RTGI, reflections, mirrors,
+/// directional shadows, water, and full textures intact. Applies ONLY when
+/// running Series X on a <=8 GB card and ONLY for fields the user left at
+/// `default`. Opt out with `DAGGER_SERIES_X_OPT=0`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_series_x_8gb_profile(
+    block: *mut u8,
+    opts: &[Opt],
+    first: bool,
+    ours: &mut Vec<String>,
+) {
+    for o in opts {
+        if !is_series_x_opt_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let target = match o.def.key {
+            // Keep native Series X `bvh_quality` (High), `tessellation` (High), and
+            // `volumetrics_quality` (Ultra 4) 100% untouched so RT headlight shadows never
+            // self-intersect coarse road BVH meshes and car high-beam volumetric cones stay
+            // silky smooth without pixelation. Trim only zero-loss background passes here.
+            "deepsurface_quality" => (base > 1.0).then_some(1.0),
+            // 2 SSRO samples cleaned effortlessly by SVGF denoiser.
+            "ssro_sample_count" => (base > 2.0).then_some(2.0),
+            // Heavy micro-detail toggles with zero noticeable loss.
+            "volumetrics_raymarch_resolution_unclamped"
+            | "tree_tessellation_enabled"
+            | "shadow_particle_shadows"
+            | "rt_lod_light_shadows"
+            | "map_msaa" => (base > 0.0).then_some(0.0),
+            _ => None,
+        };
+        if let Some(val) = target {
+            // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
+            unsafe { put(block, o.def.target, val) };
+            if first {
+                ours.push(format!("{} {} (auto series-x 8gb; title {})", o.def.key, o.number(val), o.number(base)));
             }
         }
     }
@@ -830,7 +943,8 @@ pub unsafe fn applying(block: *mut u8) {
                 if first
                     || o.title.is_none()
                     || !((draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                        || (distant_detail_enabled() && is_distant_default_controlled(o.def.key)))
+                        || (distant_detail_enabled() && is_distant_default_controlled(o.def.key))
+                        || (series_x_opt_enabled() && is_series_x_opt_controlled(o.def.key)))
                 {
                     o.title = Some(was);
                 }
@@ -864,10 +978,15 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    let high_vram = CARD_BUDGET_MB.load(Ordering::Relaxed) >= 10_000;
+    let series_x = dagger_gpu::console::current() == dagger_gpu::console::Console::SeriesX;
     if distant_detail_enabled() {
-        let high_vram = CARD_BUDGET_MB.load(Ordering::Relaxed) >= 10_000;
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
-        unsafe { apply_distant_defaults(block, &s.opts, draw_scale, high_vram, first, &mut ours) };
+        unsafe { apply_distant_defaults(block, &s.opts, draw_scale, high_vram, series_x, first, &mut ours) };
+    }
+    if series_x && !high_vram && series_x_opt_enabled() {
+        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
+        unsafe { apply_series_x_8gb_profile(block, &s.opts, first, &mut ours) };
     }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
@@ -1022,9 +1141,14 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
+        // When ultrawide / custom any-resolution patches are active (`any_size()`),
+        // `apps/dagger` `hooks::backbuffer_budget` ALREADY allocates the separate UI
+        // plane (e.g. 5160x2160 at 3440x1440). Keeping `0x638` ON for Series X
+        // ultrawide puts subtitles, minimap, and HUD onto Plane 2 (`planes_over = 1`)
+        // so FSR Frame Generation never jitters or echoes subtitles and minimap text!
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !any_size() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);
@@ -1317,7 +1441,7 @@ mod tests {
         // Initialize explicit user override in block as 0.0 (low).
         unsafe { put(b, opts[0].def.target, 0.0) };
         let mut log = Vec::new();
-        unsafe { apply_distant_defaults(b, &opts, Some(1.0), true, true, &mut log) };
+        unsafe { apply_distant_defaults(b, &opts, Some(1.0), true, false, true, &mut log) };
         // User override (`imposter_quality = low`) stays untouched.
         assert_eq!(unsafe { get(b, opts[0].def.target) }, Some(0.0));
         // Un-overridden Series S defaults are upgraded cleanly for >=10 GB VRAM.
@@ -1341,16 +1465,62 @@ mod tests {
             make_opt("texture_streaming_quality", 0.0),
             make_opt("max_tex_upgrades_per_frame", 5.0),
             make_opt("world_height_shadow_quality", 0.0),
+            make_opt("shadow_long_shadows", 0.0),
             make_opt("lod_scale", 1.0),
         ];
-        unsafe { put(b, opts[4].def.target, 1.0) };
+        unsafe { put(b, opts[5].def.target, 1.0) };
         let mut log = Vec::new();
-        unsafe { apply_distant_defaults(b, &opts, Some(1.0), false, true, &mut log) };
-        // 8 GB card: sharp horizon imposters/shadows without over-budget texture streaming bloat.
+        unsafe { apply_distant_defaults(b, &opts, Some(1.0), false, false, true, &mut log) };
+        // 8 GB card (Series S): sharp horizon imposters, High height shadows, long shadows on,
+        // 24/frame mip upgrade rate, and gentle +18% LOD boost while keeping the
+        // streaming ring at Series S VRAM-safe defaults.
         assert_eq!(unsafe { get(b, opts[0].def.target) }, Some(2.0));
-        assert_eq!(unsafe { get(b, opts[1].def.target) }, Some(1.0));
-        assert_eq!(unsafe { get(b, opts[2].def.target) }, Some(10.0));
+        assert_eq!(unsafe { get(b, opts[1].def.target) }, Some(0.0));
+        assert_eq!(unsafe { get(b, opts[2].def.target) }, Some(24.0));
         assert_eq!(unsafe { get(b, opts[3].def.target) }, Some(2.0));
         assert_eq!(unsafe { get(b, opts[4].def.target) }, Some(1.0));
+        assert!((unsafe { get(b, opts[5].def.target) }.unwrap() - 1.18).abs() < 1e-5);
+    }
+
+    #[test]
+    fn series_x_8gb_profile_trims_heavy_passes_without_overwriting_user_choice() {
+        let mut block = vec![0u8; BLOCK_SIZE];
+        let b = block.as_mut_ptr();
+        let make_opt = |key: &str, title: f64, wanted: Pick| {
+            let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
+            Opt { def, wanted, running: wanted, queued: None, title: Some(title), env: None }
+        };
+        let deep_high = parse(SETTINGS.iter().find(|d| d.key == "deepsurface_quality").unwrap(), "high").unwrap();
+        let opts = vec![
+            make_opt("deepsurface_quality", 2.0, deep_high),
+            make_opt("bvh_quality", 2.0, None),
+            make_opt("volumetrics_quality", 4.0, None),
+            make_opt("ssro_sample_count", 4.0, None),
+            make_opt("shadow_particle_shadows", 1.0, None),
+            make_opt("lod_scale", 1.0, None),
+            make_opt("max_tex_upgrades_per_frame", 5.0, None),
+        ];
+        unsafe {
+            put(b, opts[0].def.target, 2.0);
+            put(b, opts[1].def.target, 2.0);
+            put(b, opts[2].def.target, 4.0);
+            put(b, opts[5].def.target, 1.0);
+        }
+        let mut log = Vec::new();
+        unsafe {
+            apply_distant_defaults(b, &opts, Some(1.0), false, true, true, &mut log);
+            apply_series_x_8gb_profile(b, &opts, true, &mut log);
+        }
+        // User override (`deepsurface_quality = high`) stays untouched.
+        assert_eq!(unsafe { get(b, opts[0].def.target) }, Some(2.0));
+        // Native Series X BVH (High) and Volumetrics (Ultra 4) are preserved intact!
+        assert_eq!(unsafe { get(b, opts[1].def.target) }, Some(2.0));
+        assert_eq!(unsafe { get(b, opts[2].def.target) }, Some(4.0));
+        // Background passes are still cleanly trimmed.
+        assert_eq!(unsafe { get(b, opts[3].def.target) }, Some(2.0));
+        assert_eq!(unsafe { get(b, opts[4].def.target) }, Some(0.0));
+        // Series X 8 GB gets gentle +10% distant LOD boost + 24/frame texture upgrades.
+        assert!((unsafe { get(b, opts[5].def.target) }.unwrap() - 1.10).abs() < 1e-5);
+        assert_eq!(unsafe { get(b, opts[6].def.target) }, Some(24.0));
     }
 }

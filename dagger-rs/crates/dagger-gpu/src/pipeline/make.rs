@@ -140,14 +140,39 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
 fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
+    headroom_allows_preload_split(headroom, floor, floor)
+}
+
+fn headroom_allows_preload_split(
+    headroom: Option<(u64, u64)>,
+    commit_floor: u64,
+    phys_floor: u64,
+) -> bool {
     match headroom {
-        Some((commit, phys)) => commit >= floor && phys >= floor,
+        Some((commit, phys)) => commit >= commit_floor && phys >= phys_floor,
         None => true,
     }
 }
 
-// Tequila's optional broader retention, with the same physical and commit
+fn preload_floors_for_host(tier: u8, base_floor: u64, tight_ram: bool) -> (u64, u64) {
+    if tier == TIER_DRAWN {
+        // On Windows 11 16 GB PCs, OS standby file cache naturally holds
+        // `ullAvailPhys` around ~1.0-1.4 GiB even while 30-46 GiB of commit
+        // headroom is free (Windows reclaims standby cache instantaneously).
+        // Keeping the commit floor at 2 GiB protects against real OOM/paging
+        // while a 512 MiB (1 GiB on >18 GiB hosts) physical floor ensures all
+        // ~4k previously drawn world/car/damage PSOs actually preload at
+        // startup instead of skipping every entry and popping in layer-by-layer.
+        let phys_floor = if tight_ram { 512 << 20 } else { 1024 << 20 };
+        (base_floor, phys_floor.min(base_floor))
+    } else {
+        (base_floor, base_floor)
+    }
+}
+
+// Optional broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
 // expensive, so only the explicit "all" mode includes them.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -181,23 +206,17 @@ fn extra_retention(variant: bool) -> bool {
 static PRELOAD_RAM_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_UNSEEN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_DRAWN_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+static PRELOAD_DRAWN_LOW_STREAK: AtomicU64 = AtomicU64::new(0);
 static PRELOAD_RAM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn preload_allowed_for(tier: u8) -> bool {
     let mode = preload_no_depth_mode();
-    let Some(mut floor) = preload_floor_for(mode, tier) else {
+    let Some(base_floor) = preload_floor_for(mode, tier) else {
         return false;
     };
     static TIGHT_RAM: OnceLock<bool> = OnceLock::new();
-    if tier == TIER_DRAWN
-        && *TIGHT_RAM.get_or_init(|| total_ram_gib().is_some_and(|gb| gb <= 18))
-    {
-        // Keep >= 1.75 GiB free physical/commit headroom on 16 GiB PCs: high
-        // enough to prevent Windows page-file thrashing (unlike the old 291 MB
-        // collapse) while still letting all ~3.7k drawn PSOs preload at startup
-        // so driving does not hit 35-360 ms on-demand PSO stalls.
-        floor = 1792 << 20;
-    }
+    let tight_ram = *TIGHT_RAM.get_or_init(|| total_ram_gib().is_some_and(|gb| gb <= 18));
+    let (commit_floor, phys_floor) = preload_floors_for_host(tier, base_floor, tight_ram);
     let exhausted = if tier == TIER_DRAWN {
         &PRELOAD_DRAWN_EXHAUSTED
     } else {
@@ -210,19 +229,30 @@ fn preload_allowed_for(tier: u8) -> bool {
     const SAMPLE_STRIDE: u64 = 8;
     if PRELOAD_RAM_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
         let headroom = avail_memory_headroom();
-        if !headroom_allows_preload(headroom, floor) {
+        if !headroom_allows_preload_split(headroom, commit_floor, phys_floor) {
+            if tier == TIER_DRAWN {
+                // Require 3 consecutive low samples before permanently latching
+                // TIER_DRAWN exhausted so a transient OS standby dip never skips
+                // all ~4k previously drawn world/vehicle/damage PSOs.
+                if PRELOAD_DRAWN_LOW_STREAK.fetch_add(1, Ordering::Relaxed) + 1 < 3 {
+                    return true;
+                }
+            }
             if !exhausted.swap(true, Ordering::Relaxed) {
                 let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
                 tracing::info!(
                     tier,
-                    floor_mb = floor >> 20,
+                    commit_floor_mb = commit_floor >> 20,
+                    phys_floor_mb = phys_floor >> 20,
                     avail_commit_mb = commit_mb,
                     avail_phys_mb = phys_mb,
-                    "pipelines: RAM headroom reached preload safety floor; remaining unseen graphics_no_depth PSOs will load on demand"
+                    "pipelines: RAM headroom reached preload safety floor; remaining PSOs will load on demand"
                 );
             }
             PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return false;
+        } else if tier == TIER_DRAWN {
+            PRELOAD_DRAWN_LOW_STREAK.store(0, Ordering::Relaxed);
         }
     }
     true
@@ -704,6 +734,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 if !p.computes() {
                     super::created::note_drawn(&p.key);
+                    crate::render_audit::note_marked_precompile();
                 }
                 if let Some(base) = &p.base {
                     // The next start makes the variant with its pipeline ([`listed`]).
@@ -730,13 +761,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if is_cull {
         wait_for(p, frame);
     } else if p.slow.load(Ordering::Relaxed) {
-        wait(p, frame);
+        // Non-lasting graphics PSOs that already exceeded their in-world budget
+        // stay queued at REQUESTED priority on background workers instead of
+        // burning 500 ms every frame in `wait()` (prevents mechanic-shop/garage slideshows).
+        if p.lasting() || p.computes() {
+            wait(p, frame);
+        }
     } else if waits_for_all() {
         // Non-lasting quad mask variants seamlessly fall back to their base
         // pipeline (`draw::State::quad_pipeline`) while workers finish building
         // them (#1640), eliminating multi-second title-thread stalls.
         let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
+        // When a car crashes and switches to a damaged/deformed G-buffer material
+        // PSO (`is_async_geometry()`), dropping the draw while its depth pre-pass
+        // still writes Z flashes the entire car pitch-black for ~0.5 s. Give
+        // low-backlog in-world async geometry PSOs a tiny bounded fast-wait
+        // (22 ms/PSO, 35 ms/frame cap inside `wait_for`) so cached disk blobs
+        // load on frame 1 with zero black flash while cold compiles still stay async.
+        let async_fast_wait = p.is_async_geometry() && !bulk_building() && waiting() <= 24;
+        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics() || async_fast_wait) {
             wait_for(p, frame);
         }
     } else {
@@ -890,15 +933,51 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let started = Instant::now();
     let is_cull = p.shaders.iter().any(|shader| shader.cull);
     let in_world = !bulk_building() && !wait_all_graphics();
-    // For in-world non-cull, non-lasting graphics PSOs (e.g. unseen decals/shadows),
-    // leave compilation on background workers and bound the wait to 250 ms: cached
-    // blobs finish in 2-40 ms with zero pop-in, while slow uncached DXC compiles
-    // cannot freeze the frame, audio, or keyboard for 500-4000 ms.
-    let bounded_graphics = in_world && !is_cull && !p.lasting() && !p.computes();
+    // For in-world non-cull, non-lasting graphics PSOs (e.g. unseen mechanic-shop
+    // paint/UI/decal permutations), share a 75 ms per-frame budget across all threads
+    // (55 ms per PSO): cached world/distant-LOD disk blobs finish cleanly on frame 1
+    // with minimal dropped draws, while a 30+ PSO garage burst compiles asynchronously
+    // on workers instead of freezing the game for 5-10 seconds.
+    const IN_WORLD_GRAPHICS_BUDGET: Duration = Duration::from_millis(75);
+    const IN_WORLD_GRAPHICS_PER_PSO: Duration = Duration::from_millis(55);
+    // Tighter fast-wait budget for depth-tested world/vehicle material PSOs
+    // (e.g. car-crash deformation/damage shaders): finishes cached on-disk blobs
+    // in 3-15 ms (eliminating the 0.5 s pitch-black car flash on impact) without
+    // ever stalling gameplay on brand-new cold shader compiles.
+    const IN_WORLD_ASYNC_GEOM_BUDGET: Duration = Duration::from_millis(35);
+    const IN_WORLD_ASYNC_GEOM_PER_PSO: Duration = Duration::from_millis(22);
+    static GRAPHICS_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    static ASYNC_GEOM_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+
+    // Fullscreen `graphics_no_depth` passes that write render targets (`NumRenderTargets > 0`)
+    // initialize persistent sky, lighting, GI, exposure, LUT, and hair-strand caches on frame 1.
+    // Skipping them under a short timeout leaves uninitialized/NaN targets that poison temporal
+    // lighting and bloom into a permanent whiteout/RGB explosion. Only depth-tested async
+    // geometry or depth-only shadow casters (`NumRenderTargets == 0`) may safely skip a frame.
+    let is_async_geom = p.is_async_geometry();
+    let is_fullscreen_rt =
+        !is_async_geom && p.graphics.as_deref().is_some_and(|g| g.targets.NumRenderTargets > 0);
+    let bounded_graphics = in_world && !is_cull && !p.lasting() && !p.computes() && !is_fullscreen_rt;
+    let reserved_graphics = if bounded_graphics {
+        let (spent_lock, frame_cap, pso_cap) = if is_async_geom {
+            (&ASYNC_GEOM_SPENT, IN_WORLD_ASYNC_GEOM_BUDGET, IN_WORLD_ASYNC_GEOM_PER_PSO)
+        } else {
+            (&GRAPHICS_SPENT, IN_WORLD_GRAPHICS_BUDGET, IN_WORLD_GRAPHICS_PER_PSO)
+        };
+        let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if spent.0 != frame {
+            *spent = (frame, Duration::ZERO);
+        }
+        let left = frame_cap.saturating_sub(spent.1).min(pso_cap);
+        spent.1 += left;
+        left
+    } else {
+        Duration::ZERO
+    };
     let limit = if !in_world || is_cull {
         None
     } else if bounded_graphics {
-        Some(Duration::from_millis(250))
+        Some(reserved_graphics)
     } else {
         Some(Duration::from_secs(4))
     };
@@ -907,34 +986,54 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiter::enter();
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(15);
-        while p.made.get().is_none() {
-            let elapsed = started.elapsed();
-            if limit.is_some_and(|max| elapsed >= max) {
-                p.slow.store(true, Ordering::Relaxed);
-                break;
+        if bounded_graphics && reserved_graphics.is_zero() {
+            p.slow.store(true, Ordering::Relaxed);
+        } else {
+            if bounded_graphics {
+                // Jump urgent on-screen shadow/car-damage PSOs to the front of
+                // `requested` and wake idle requested-lane workers immediately.
+                bump(p);
+                AVAILABLE.notify_all();
             }
-            let slice = match limit {
-                Some(max) => max.saturating_sub(elapsed).min(Duration::from_millis(50)),
-                None => Duration::from_secs(1),
-            };
-            held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
+            let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+            let _waiter = DoneWaiter::enter();
+            let (lock, done) = &DONE;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut said = Duration::from_secs(15);
+            while p.made.get().is_none() {
+                let elapsed = started.elapsed();
+                if limit.is_some_and(|max| elapsed >= max) {
+                    p.slow.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let slice = match limit {
+                    Some(max) => max.saturating_sub(elapsed).min(Duration::from_millis(8)),
+                    None => Duration::from_secs(1),
+                };
+                held = done.wait_timeout(held, slice).unwrap_or_else(|e| e.into_inner()).0;
+                if started.elapsed() >= said {
+                    said *= 2;
+                    tracing::warn!(
+                        s = started.elapsed().as_secs(),
+                        being_made = waiting(),
+                        shaders = ?p.shaders,
+                        "pipeline: a draw or dispatch is still waiting for it"
+                    );
+                }
             }
         }
     }
     let waited = started.elapsed();
+    if bounded_graphics && !reserved_graphics.is_zero() {
+        let refund = reserved_graphics.saturating_sub(waited);
+        if !refund.is_zero() {
+            let spent_lock = if is_async_geom { &ASYNC_GEOM_SPENT } else { &GRAPHICS_SPENT };
+            let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if spent.0 == frame {
+                spent.1 = spent.1.saturating_sub(refund);
+            }
+        }
+    }
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
@@ -2009,16 +2108,27 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
     }
 }
 
+fn bulk_headroom_low(commit: u64, phys: u64) -> bool {
+    const PLENTY_COMMIT_BYTES: u64 = 4 << 30;
+    let phys_low = if commit >= PLENTY_COMMIT_BYTES { 512 << 20 } else { 1024 << 20 };
+    commit < COMMIT_LOW_BYTES || phys < phys_low
+}
+
+fn bulk_headroom_recovered(commit: u64, phys: u64) -> bool {
+    const COMMIT_RESUME_BYTES: u64 = 3 << 30;
+    const PLENTY_COMMIT_BYTES: u64 = 4 << 30;
+    let phys_resume = if commit >= PLENTY_COMMIT_BYTES { 896 << 20 } else { 1536 << 20 };
+    commit >= COMMIT_RESUME_BYTES && phys >= phys_resume
+}
+
 /// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
 /// cap extra workers (`worker >= 2`) if Windows commit headroom drops below
-/// 2 GiB (resumes at 3 GiB) OR available physical RAM drops below 1 GiB
-/// (resumes at 1.5 GiB). Keeping the physical RAM floor at 1 GiB avoids
-/// falsely throttling healthy 16 GB Windows 11 hosts where OS standby cache
-/// naturally holds `ullAvailPhys` around ~1.5-2.1 GiB with 30+ GiB commit free.
+/// 2 GiB (resumes at 3 GiB) OR available physical RAM drops below 512 MiB
+/// (resumes at 896 MiB when >= 4 GiB commit is free, or 1 GiB / 1.5 GiB when
+/// commit is tighter). Avoids falsely throttling healthy 16 GB Windows 11 hosts
+/// where OS standby cache holds `ullAvailPhys` around ~1.1-1.4 GiB with 40+ GiB
+/// of commit headroom free.
 fn wait_for_commit_headroom(worker: usize) {
-    const COMMIT_RESUME_BYTES: u64 = 3 << 30;
-    const PHYS_LOW_BYTES: u64 = 1280 << 20;
-    const PHYS_RESUME_BYTES: u64 = 1792 << 20;
     const SAMPLE_STRIDE: u64 = 8;
 
     static CHECKS: AtomicU64 = AtomicU64::new(0);
@@ -2035,7 +2145,7 @@ fn wait_for_commit_headroom(worker: usize) {
     let Some((mut commit, mut phys)) = avail_memory_headroom() else {
         return;
     };
-    if !already && commit >= COMMIT_LOW_BYTES && phys >= PHYS_LOW_BYTES {
+    if !already && !bulk_headroom_low(commit, phys) {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
@@ -2046,7 +2156,7 @@ fn wait_for_commit_headroom(worker: usize) {
             "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
         );
     }
-    while (commit < COMMIT_RESUME_BYTES || phys < PHYS_RESUME_BYTES) && bulk_building() {
+    while !bulk_headroom_recovered(commit, phys) && bulk_building() {
         std::thread::sleep(Duration::from_millis(100));
         match avail_memory_headroom() {
             Some((c, p)) => {
@@ -2506,5 +2616,17 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+
+        // 16 GB Windows 11 host with standby cache (~1.25 GiB free phys, 46 GiB commit free)
+        // must still allow TIER_DRAWN preloading and full startup worker concurrency.
+        let (cf, pf) = preload_floors_for_host(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, true);
+        assert!(headroom_allows_preload_split(Some((46 * GIB, 1280 << 20)), cf, pf));
+        assert!(!headroom_allows_preload_split(Some((46 * GIB, 400 << 20)), cf, pf));
+        assert!(!headroom_allows_preload_split(Some((1500 << 20, 4 * GIB)), cf, pf));
+        assert!(!bulk_headroom_low(46 * GIB, 1280 << 20));
+        assert!(bulk_headroom_low(46 * GIB, 400 << 20));
+        assert!(bulk_headroom_low(1500 << 20, 4 * GIB));
+        assert!(bulk_headroom_recovered(46 * GIB, 900 << 20));
+        assert!(!bulk_headroom_recovered(46 * GIB, 700 << 20));
     }
 }

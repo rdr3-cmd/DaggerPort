@@ -22,15 +22,21 @@ use crate::hdrfix::{Guides, Repaired, guide_formats};
 use crate::host::HostList;
 
 const GROUP: u32 = 16;
-const SRVS_PER_SLOT: u32 = 8;
+const SRVS_PER_SLOT: u32 = 9;
 const UAVS_PER_SLOT: u32 = 3;
-const VIEWS_PER_PASS: u32 = SRVS_PER_SLOT + UAVS_PER_SLOT; // 11
+const VIEWS_PER_PASS: u32 = SRVS_PER_SLOT + UAVS_PER_SLOT; // 12
 const PASSES_PER_FRAME: u32 = 2;
-const VIEWS_PER_LEASE: u32 = VIEWS_PER_PASS * PASSES_PER_FRAME; // 22
+const VIEWS_PER_LEASE: u32 = VIEWS_PER_PASS * PASSES_PER_FRAME; // 24
 const FRESH_FRAMES: u64 = 4;
 
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicU32 = AtomicU32::new(0);
+static RESET_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Invalidates SVGF temporal history on the next frame (e.g. swapchain resize or pause).
+pub(crate) fn reset() {
+    RESET_PENDING.store(true, Relaxed);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -86,6 +92,9 @@ struct Textures {
     last_frame: u64,
 }
 
+// SAFETY: D3D12 resources are free-threaded; deferred release via `host::drop_later` is safe.
+unsafe impl Send for Textures {}
+
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -93,7 +102,8 @@ struct Pass {
     step: u32,
     busy_pairs: AtomicU32,
     root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    pso_pass0: ID3D12PipelineState,
+    pso_pass1: ID3D12PipelineState,
     textures: Mutex<Option<Textures>>,
 }
 
@@ -189,17 +199,28 @@ impl Pass {
             },
         ];
         let root = crate::host::root_signature_from_params(device, &params)?;
-        let baked = include_bytes!(concat!(env!("OUT_DIR"), "/svgf.cso"));
-        let code = if baked.is_empty() {
-            crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))?
+        let baked0 = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_p0.cso"));
+        let code0 = if baked0.is_empty() {
+            crate::host::compile(SOURCE, s!("main_pass0"), s!("cs_5_1"))?
         } else {
-            baked.to_vec()
+            baked0.to_vec()
         };
-        // SAFETY: valid root signature, compiled bytecode, and descriptor heap creation.
+        let baked1 = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_p1.cso"));
+        let code1 = if baked1.is_empty() {
+            crate::host::compile(SOURCE, s!("main_pass1"), s!("cs_5_1"))?
+        } else {
+            baked1.to_vec()
+        };
+        // SAFETY: valid root signature, compiled bytecodes, and descriptor heap creation.
         unsafe {
-            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let pso_pass0: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code0.as_ptr().cast(), BytecodeLength: code0.len() },
+                ..Default::default()
+            })?;
+            let pso_pass1: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code1.as_ptr().cast(), BytecodeLength: code1.len() },
                 ..Default::default()
             })?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -215,7 +236,8 @@ impl Pass {
                 views,
                 busy_pairs: AtomicU32::new(0),
                 root,
-                pso,
+                pso_pass0,
+                pso_pass1,
                 textures: Mutex::new(None),
             })
         }
@@ -244,7 +266,7 @@ impl Pass {
         let need_alloc = guard
             .as_ref()
             .is_none_or(|t| t.width != w || t.height != h || t.out_fmt != out_fmt || t.in_place != in_place);
-        let mut reset = force_reset;
+        let mut reset = force_reset || RESET_PENDING.swap(false, Relaxed);
         if need_alloc {
             let make = || -> windows::core::Result<Textures> {
                 Ok(Textures {
@@ -268,7 +290,9 @@ impl Pass {
             };
             match make() {
                 Ok(t) => {
-                    *guard = Some(t);
+                    if let Some(old) = guard.replace(t) {
+                        crate::host::drop_later(old);
+                    }
                     reset = true;
                 }
                 Err(e) => {
@@ -370,6 +394,9 @@ pub(crate) fn denoise(
     reset: bool,
     guides: Option<Guides<'_>>,
     reactive_res: Option<&ID3D12Resource>,
+    wheel_chaos: Option<&ID3D12Resource>,
+    raw_mv: Option<&ID3D12Resource>,
+    jitter: [f32; 2],
 ) -> Option<Repaired> {
     if !hdr || !enabled() || render[0] == 0 || render[1] == 0 {
         return None;
@@ -438,7 +465,8 @@ pub(crate) fn denoise(
         | (u32::from(glints) << 3)
         | (u32::from(motion_bias) << 4)
         | (u32::from(in_place) << 5)
-        | (u32::from(reactive_view.is_some()) << 6);
+        | (u32::from(reactive_view.is_some()) << 6)
+        | (u32::from(wheel_chaos.is_some()) << 7);
     let sigma_l: f32 = if strong { 4.8 } else { 3.4 };
     let max_hist: f32 = if strong { 12.0 } else { 8.0 };
     let groups = (w.div_ceil(GROUP), h.div_ceil(GROUP));
@@ -449,9 +477,9 @@ pub(crate) fn denoise(
     let [out_uav, out_srv] = crate::barriers::srv_to_uav_around(out_target);
 
     list.note_gpu_work();
-    crate::cardzones::own(list, "layer: Dagger SVGF v3 fused 2-pass denoiser");
+    crate::cardzones::own(list, "layer: SVGF Pass 0 (temporal+sanitize)");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("Dagger SVGF v3 fused 2-pass denoiser (ours) {w}x{h}"));
+    list.note_op(|| format!("Dagger SVGF v3.3 fused 2-pass denoiser (ours) {w}x{h}"));
 
     let l = &list.list;
     // SAFETY: open host list, valid descriptors in leased slot, all inputs in SRV state,
@@ -470,9 +498,14 @@ pub(crate) fn denoise(
         } else {
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r8)), cpu(0, 7));
         }
-        device.CreateUnorderedAccessView(&hist_curr, None::<&ID3D12Resource>, Some(&uav_desc(f16x4)), cpu(0, 8));
-        device.CreateUnorderedAccessView(&state_curr, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(0, 9));
-        device.CreateUnorderedAccessView(&bias, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(0, 10));
+        if let Some(w_tex) = wheel_chaos {
+            device.CreateShaderResourceView(w_tex, Some(&srv_desc(r8)), cpu(0, 8));
+        } else {
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r8)), cpu(0, 8));
+        }
+        device.CreateUnorderedAccessView(&hist_curr, None::<&ID3D12Resource>, Some(&uav_desc(f16x4)), cpu(0, 9));
+        device.CreateUnorderedAccessView(&state_curr, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(0, 10));
+        device.CreateUnorderedAccessView(&bias, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(0, 11));
 
         // --- Fused Pass 1 descriptors: 20x20 LDS 2-Ring A-Trous + Albedo Re-Mod (hist_curr -> out_target) ---
         device.CreateShaderResourceView(&hist_curr, Some(&srv_desc(f16x4)), cpu(1, 0));
@@ -488,22 +521,29 @@ pub(crate) fn denoise(
         for reg in 5..8 {
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(f16x4)), cpu(1, reg));
         }
-        device.CreateUnorderedAccessView(out_target, None::<&ID3D12Resource>, Some(&uav_desc(out_fmt)), cpu(1, 8));
-        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(1, 9));
-        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(1, 10));
+        if let Some(w_tex) = wheel_chaos {
+            device.CreateShaderResourceView(w_tex, Some(&srv_desc(r8)), cpu(1, 8));
+        } else {
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r8)), cpu(1, 8));
+        }
+        device.CreateUnorderedAccessView(out_target, None::<&ID3D12Resource>, Some(&uav_desc(out_fmt)), cpu(1, 9));
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(1, 10));
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(1, 11));
 
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
 
-        // Pass 0 (Temporal accumulation + NaN/wall-line repair)
+        // Pass 0 (Dedicated PSO: 18x18 LDS Temporal accumulation + NaN/wall-line repair)
+        l.SetPipelineState(&pass.pso_pass0);
         crate::barriers::record_textures7(&list.list7, &[hist_uav, state_uav, bias_uav]);
         let p0 = [w, h, 0u32, flags, mv_scale[0].to_bits(), mv_scale[1].to_bits(), sigma_l.to_bits(), max_hist.to_bits()];
         l.SetComputeRoot32BitConstants(0, 8, p0.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, gpu(0));
         l.Dispatch(groups.0, groups.1, 1);
 
-        // Fused Pass 1 (20x20 LDS 2-ring A-Trous + Albedo re-modulation directly into out_hdr)
+        // Fused Pass 1 (Dedicated PSO: 20x20 LDS 16-tap diamond 5x5 A-Trous + Albedo re-modulation)
+        crate::cardzones::own(list, "layer: SVGF Pass 1 (atrous+remod)");
+        l.SetPipelineState(&pass.pso_pass1);
         crate::barriers::record_textures7(&list.list7, &[hist_srv, state_srv, bias_srv, out_uav]);
         let p1 = [w, h, 1u32, flags, mv_scale[0].to_bits(), mv_scale[1].to_bits(), sigma_l.to_bits(), max_hist.to_bits()];
         l.SetComputeRoot32BitConstants(0, 8, p1.as_ptr().cast(), 0);
@@ -530,6 +570,33 @@ pub(crate) fn denoise(
         (guides.vectors, mv_fmt),
     );
 
+    // On-demand F6 Car / Wheel / Under-Car Shadow Pipeline X-Ray Debugger (5 snapshots over 20s).
+    let raw_mv_arg = raw_mv.and_then(|r| {
+        let fmt = crate::hdrfix::guide_formats(&Guides { depth: guides.depth, vectors: r, scale: guides.scale }, render)?[1];
+        Some((r, fmt))
+    });
+    crate::car_debug::capture_render_stage(
+        device,
+        list,
+        w,
+        h,
+        mv_scale,
+        jitter,
+        albedo_hw_srgb,
+        (color_res, out_fmt),
+        (out_target, out_fmt),
+        raw_mv_arg,
+        (guides.vectors, mv_fmt),
+        wheel_chaos,
+        &bias,
+        (&albedo_tex, albedo_fmt),
+        (&normals_tex, normals_fmt),
+        (guides.depth, depth_fmt),
+    );
+    if let Some((r, _)) = raw_mv_arg {
+        list.keep(r);
+    }
+
     list.keep(color_res);
     list.keep(guides.depth);
     list.keep(guides.vectors);
@@ -542,6 +609,9 @@ pub(crate) fn denoise(
     list.keep(&bias);
     if let Some((r_tex, _)) = reactive_view {
         list.keep(r_tex);
+    }
+    if let Some(w_tex) = wheel_chaos {
+        list.keep(w_tex);
     }
     if let Some(ref out_hdr) = out_hdr_opt {
         list.keep(out_hdr);
@@ -573,8 +643,11 @@ mod tests {
     #[test]
     fn svgf_shader_compiles_cleanly() {
         use windows::core::s;
-        let bytecode = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))
-            .unwrap_or_else(|e| panic!("svgf shader failed to compile: {e}"));
-        assert!(bytecode.len() > 64);
+        let p0 = crate::host::compile(SOURCE, s!("main_pass0"), s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("svgf pass0 shader failed to compile: {e}"));
+        let p1 = crate::host::compile(SOURCE, s!("main_pass1"), s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("svgf pass1 shader failed to compile: {e}"));
+        assert!(p0.len() > 64);
+        assert!(p1.len() > 64);
     }
 }

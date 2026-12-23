@@ -131,10 +131,25 @@ fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// Pending resolution patches. The title can still report a listed size
+/// when the ultrawide patcher renders to a different output and UI target.
+#[derive(Clone, Copy)]
+pub struct UltrawideTarget {
+    pub output: (u32, u32),
+    pub ui: (u32, u32),
+    pub hosted: bool,
+}
+
+static ULTRAWIDE_TARGET: std::sync::OnceLock<UltrawideTarget> = std::sync::OnceLock::new();
+
+pub fn ultrawide_target() -> Option<UltrawideTarget> {
+    ULTRAWIDE_TARGET.get().copied()
+}
+
 /// Starts the built-in ultrawide & any-resolution patcher ([`dagger_ultrawide`]) when
 /// `DAGGER_ULTRAWIDE=1`, its options in `ultrawide\uw-options.ini` beside the
 /// executable; or, for a Resolution the title does not list
-/// ([`unlisted_resolution`], 16:10), only its resolution, aspect and UI
+/// ([`unlisted_resolution`], 3440x1440 or 16:10), only its resolution, aspect and UI
 /// patches at that size, whatever the toggle says: the ini is not used
 /// then, and the back-buffer block, heaps and page pool stay this layer's
 /// (`hooks` capacities and `backbuffer_budget`, sized from that output).
@@ -149,19 +164,23 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
         return;
     };
     let started = dagger_ultrawide::start_at(dir, game_dir.map(Path::to_path_buf), custom);
-    if started.patching && started.res.is_some() {
+    if started.patching
+        && let Some(output) = started.res
+    {
+        let _ = ULTRAWIDE_TARGET.set(UltrawideTarget {
+            output,
+            ui: started.ui.unwrap_or(output),
+            hosted: started.hosted,
+        });
         // Asked at the title's first settings apply: whether the patches went
         // in, which the output size and the back-buffer budget follow.
         dagger_hle::settings::any_size_patches(dagger_ultrawide::settle);
     }
     let res = started.res.map_or("the title's own".to_string(), |(w, h)| format!("{w}x{h}"));
-    tracing::info!(res = %res, patching = started.patching, toggled, hosted = custom.is_some(), "ultrawide on");
+    tracing::info!(res = %res, patching = started.patching, toggled, hosted = started.hosted, "ultrawide on");
     match custom {
-        Some(_) if toggled => eprintln!(
-            "Resolution {res} is not one the title lists: built-in any-resolution patches are active at that size; uw-options.ini is not used with a 16:10 Resolution."
-        ),
         Some(_) => eprintln!(
-            "Resolution {res} is not one the title lists: built-in any-resolution patches are active at that size."
+            "Resolution {res} uses DaggerPort's built-in ultrawide/any-resolution patches (ignoring uw-options.ini)."
         ),
         None => eprintln!(
             "Ultrawide active (DaggerPort): {res} resolution; options in {}.",
@@ -171,7 +190,7 @@ pub fn start_ultrawide(game_dir: Option<&Path>) {
 }
 
 /// The Resolution option's size (`DAGGER_RESOLUTION`) when the title's own
-/// mode list does not have it (the 16:10 sizes): those need
+/// mode list lacks it (3440x1440 or a 16:10 preset). These sizes need
 /// [`dagger_ultrawide`]'s any-resolution patches, which this then starts
 /// with that size whatever the Ultrawide toggle says.
 fn unlisted_resolution() -> Option<(u32, u32)> {

@@ -103,8 +103,25 @@ namespace Dagger.Launcher
             return !string.IsNullOrEmpty(exeLoc) ? exeLoc : AppDomain.CurrentDomain.BaseDirectory;
         }
         public static string P(params string[] parts) { return System.IO.Path.Combine(new[] { Root }.Concat(parts).ToArray()); }
-        public static string Exe { get { return P("dagger-rs", "target", "release", "dagger.exe"); } }
-        public static string Bindings { get { return P("dagger-rs", "target", "release", "bindings.ini"); } }
+        public static string Exe
+        {
+            get
+            {
+                string dev = P("dagger-rs", "target", "release", "dagger.exe");
+                if (File.Exists(dev)) return dev;
+                string portable = P("dagger.exe");
+                return File.Exists(portable) ? portable : dev;
+            }
+        }
+        public static string Bindings
+        {
+            get
+            {
+                string exeDir = System.IO.Path.GetDirectoryName(Exe);
+                if (!string.IsNullOrEmpty(exeDir)) return System.IO.Path.Combine(exeDir, "bindings.ini");
+                return P("bindings.ini");
+            }
+        }
         public static string Data { get { return P("rs-data"); } }
         public static string Cache { get { return P("rs-cache"); } }
         public static string Replace { get { return P("dagger-rs", "target", "shader-replace"); } }
@@ -204,8 +221,45 @@ namespace Dagger.Launcher
         ComboBox presetBox;
         TextBlock hwSummaryText;
         TextBlock recSummaryText;
+        TextBlock lsStatusTitle;
+        TextBlock lsStatusDetail;
+        TextBlock playLsChipText;
+        Button lsInstallBtn;
+        Button lsOpenBtn;
+        Button lsUninstallBtn;
+        bool lsInstalling;
+        bool lsStartedByUs;
         bool applyingPreset;
         bool updatingUi;
+        Process shaderPrepProc;
+        bool shaderPrepCancelling;
+        Stopwatch shaderPrepWatch;
+        ProgressBar shaderPrepBar;
+        TextBlock shaderPrepTitle;
+        TextBlock shaderPrepDetail;
+        TextBlock shaderCacheStats;
+        Button shaderPrepStartBtn;
+        Button shaderPrepCancelBtn;
+        // Row & dependency management
+        class RowHandle
+        {
+            public Grid Row;
+            public Border Divider;
+            public FrameworkElement Control;
+            public Border LockBadge;
+            public TextBlock LockText;
+            public string SearchText;
+        }
+        readonly Dictionary<string, List<RowHandle>> boundRows = new Dictionary<string, List<RowHandle>>(StringComparer.OrdinalIgnoreCase);
+        readonly List<RowHandle> engineFilterRows = new List<RowHandle>();
+        readonly List<Border> engineSectionCards = new List<Border>();
+        readonly List<TextBlock> engineSectionHeaders = new List<TextBlock>();
+        bool syncingDeps;
+        TextBlock pageHeaderTitle;
+        TextBlock playProfileVal;
+        TextBlock playUpscalerVal;
+        TextBlock playFgVal;
+        TextBlock playMemVal;
         readonly List<Action> refreshers = new List<Action>();
         readonly HardwareInfo hwInfo;
 
@@ -225,6 +279,7 @@ namespace Dagger.Launcher
             {
                 ApplyRecommended(true);
             }
+            SyncDependencies();
             ShowPage("Play");
         }
 
@@ -241,33 +296,82 @@ namespace Dagger.Launcher
         {
             var outer = new Border { CornerRadius = new CornerRadius(14), Background = B("Bg"), BorderBrush = B("Line"), BorderThickness = new Thickness(1), ClipToBounds = true };
             var root = new Grid();
-            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(230) });
+            root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(240) });
             root.ColumnDefinitions.Add(new ColumnDefinition());
             outer.Child = root;
 
             // sidebar
-            var side = new Border { Background = B("Side") };
+            var side = new Border { Background = B("Side"), BorderBrush = B("Line"), BorderThickness = new Thickness(0, 0, 1, 0) };
             var sp = new DockPanel { LastChildFill = false };
             side.Child = sp;
-            var brand = new StackPanel { Margin = new Thickness(26, 30, 20, 34) };
+            var brand = new StackPanel { Margin = new Thickness(24, 24, 20, 16) };
             DockPanel.SetDock(brand, Dock.Top);
-            brand.Children.Add(new DaggerMark { Width = 34, Height = 52, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 0, 0, 12) });
-            brand.Children.Add(new TextBlock { Text = "GTA Vi", FontSize = 30, FontWeight = FontWeights.Black, Foreground = B("Text"), FontFamily = new FontFamily("Segoe UI Black") });
-            brand.Children.Add(new TextBlock { Text = "D A G G E R P O R T", FontSize = 10, Foreground = B("Accent"), Margin = new Thickness(2, 2, 0, 0) });
+            var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            brandRow.Children.Add(new DaggerMark { Width = 28, Height = 44, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
+            var brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            brandText.Children.Add(new TextBlock { Text = "GTA Vi", FontSize = 26, FontWeight = FontWeights.Black, Foreground = B("Text"), FontFamily = new FontFamily("Segoe UI Black"), Margin = new Thickness(0, -2, 0, 0) });
+            brandText.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  v2.2", FontSize = 10, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(1, 1, 0, 0) });
+            brandRow.Children.Add(brandText);
+            brand.Children.Add(brandRow);
             sp.Children.Add(brand);
-            string[,] nav = { { "Play", "\uE768" }, { "Graphics", "\uE7F4" }, { "Engine & RT", "\uE9E9" }, { "Display", "\uE7F8" }, { "Controls", "\uE765" }, { "Gameplay", "\uE7FC" }, { "Audio", "\uE767" }, { "Advanced", "\uE713" } };
-            for (int i = 0; i < nav.GetLength(0); i++)
+
+            Action<string> addNavGroup = delegate(string groupTitle)
             {
-                string name = nav[i, 0];
-                var b = new ToggleButton { Style = (Style)Application.Current.Resources["NavButton"], Tag = nav[i, 1], Content = name };
+                var lbl = new TextBlock
+                {
+                    Text = groupTitle,
+                    FontSize = 10,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = B("Muted"),
+                    Margin = new Thickness(26, 12, 16, 4)
+                };
+                DockPanel.SetDock(lbl, Dock.Top);
+                sp.Children.Add(lbl);
+            };
+            Action<string, string> addNavItem = delegate(string name, string glyph)
+            {
+                var b = new ToggleButton { Style = (Style)Application.Current.Resources["NavButton"], Tag = glyph, Content = name };
                 b.Click += delegate { ShowPage(name); };
                 DockPanel.SetDock(b, Dock.Top);
                 sp.Children.Add(b);
                 navButtons[name] = b;
-            }
-            var ver = new TextBlock { Text = "DaggerPort", Foreground = B("Dim"), FontSize = 10, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(26, 0, 20, 22) };
-            DockPanel.SetDock(ver, Dock.Bottom);
-            sp.Children.Add(ver);
+            };
+
+            addNavGroup("LAUNCH");
+            addNavItem("Play", "\uE768");
+            addNavGroup("VISUALS & PERFORMANCE");
+            addNavItem("Graphics", "\uE7F4");
+            addNavItem("Display", "\uE7F8");
+            addNavItem("Lossless Scaling", "\uE945");
+            addNavItem("Engine & RT", "\uE9E9");
+            addNavGroup("SYSTEM");
+            addNavItem("Controls", "\uE765");
+            addNavItem("Gameplay", "\uE7FC");
+            addNavItem("Audio", "\uE767");
+            addNavItem("Advanced", "\uE713");
+
+            var hwFooter = new Border
+            {
+                Background = B("Card"),
+                BorderBrush = B("Line"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(12, 9, 12, 9),
+                Margin = new Thickness(14, 0, 14, 16)
+            };
+            var hwFootStack = new StackPanel();
+            string shortGpu = string.IsNullOrEmpty(hwInfo.GpuName) ? "GPU Auto" : hwInfo.GpuName.Replace("NVIDIA GeForce ", "").Replace("AMD Radeon ", "");
+            hwFootStack.Children.Add(new TextBlock { Text = shortGpu, Foreground = B("Text"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
+            hwFootStack.Children.Add(new TextBlock
+            {
+                Text = string.Format(CultureInfo.InvariantCulture, "{0:0.#} GB VRAM  ·  {1}x{2}", hwInfo.VramMb / 1024.0, hwInfo.ScreenW, hwInfo.ScreenH),
+                Foreground = B("Dim"),
+                FontSize = 10.5,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            hwFooter.Child = hwFootStack;
+            DockPanel.SetDock(hwFooter, Dock.Bottom);
+            sp.Children.Add(hwFooter);
             root.Children.Add(side);
 
             // right side: title bar, content, footer
@@ -280,6 +384,16 @@ namespace Dagger.Launcher
 
             var bar = new Grid { Background = Brushes.Transparent };
             bar.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (e.ClickCount == 1) DragMove(); };
+            pageHeaderTitle = new TextBlock
+            {
+                Text = "DAGGERPORT  /  PLAY",
+                Foreground = B("Muted"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(34, 0, 0, 0)
+            };
+            bar.Children.Add(pageHeaderTitle);
             var winBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             var min = new Button { Style = (Style)Application.Current.Resources["WinButton"], Content = "\uE921" };
             min.Click += delegate { WindowState = WindowState.Minimized; };
@@ -312,6 +426,7 @@ namespace Dagger.Launcher
 
             pages["Play"] = PlayPage();
             pages["Graphics"] = GraphicsPage();
+            pages["Lossless Scaling"] = LosslessScalingPage();
             pages["Engine & RT"] = EngineRtPage();
             pages["Display"] = DisplayPage();
             pages["Controls"] = ControlsPage();
@@ -327,6 +442,8 @@ namespace Dagger.Launcher
         {
             foreach (var kv in pages) kv.Value.Visibility = kv.Key == name ? Visibility.Visible : Visibility.Collapsed;
             foreach (var kv in navButtons) kv.Value.IsChecked = kv.Key == name;
+            if (pageHeaderTitle != null) pageHeaderTitle.Text = "DAGGERPORT  /  " + name.ToUpperInvariant();
+            if (name == "Play") UpdatePlaySummaryCards();
         }
 
         void Status(string s) { status.Text = s; }
@@ -352,21 +469,88 @@ namespace Dagger.Launcher
             return sp;
         }
 
-        Grid Row(StackPanel card, string label, string help, FrameworkElement control)
+        string BindKey(IniFile ini, string key)
         {
-            var g = new Grid { Margin = new Thickness(0, 8, 0, 8) };
+            string prefix = ini == settings ? "s:" : (ini == launcher ? "l:" : "b:");
+            return prefix + key;
+        }
+
+        void RegisterRow(IniFile ini, string key, RowHandle handle)
+        {
+            if (ini == null || string.IsNullOrEmpty(key) || handle == null) return;
+            string bk = BindKey(ini, key);
+            List<RowHandle> list;
+            if (!boundRows.TryGetValue(bk, out list))
+            {
+                list = new List<RowHandle>();
+                boundRows[bk] = list;
+            }
+            list.Add(handle);
+        }
+
+        void SetRowState(string bindKey, bool enabled, string lockReason)
+        {
+            List<RowHandle> list;
+            if (!boundRows.TryGetValue(bindKey, out list)) return;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var h = list[i];
+                h.Control.IsEnabled = enabled;
+                h.Row.Opacity = enabled ? 1.0 : 0.45;
+                if (!enabled && !string.IsNullOrEmpty(lockReason))
+                {
+                    h.LockText.Text = lockReason;
+                    h.LockBadge.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    h.LockBadge.Visibility = Visibility.Collapsed;
+                }
+            }
+        }
+
+        RowHandle Row(StackPanel card, string label, string help, FrameworkElement control)
+        {
+            var g = new Grid { Margin = new Thickness(0, 9, 0, 9) };
             g.ColumnDefinitions.Add(new ColumnDefinition());
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(260) });
-            var lab = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
-            lab.Children.Add(new TextBlock { Text = label, Foreground = B("Text"), FontSize = 14 });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(268) });
+            var lab = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 18, 0) };
+            lab.Children.Add(new TextBlock { Text = label, Foreground = B("Text"), FontSize = 13.5, FontWeight = FontWeights.Medium });
             if (!string.IsNullOrEmpty(help)) lab.Children.Add(new TextBlock { Text = help, Foreground = B("Dim"), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 2, 0, 0) });
+            var lockText = new TextBlock { Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FBBF24")), FontSize = 10.5, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+            var lockBadge = new Border
+            {
+                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#1AF59E0B")),
+                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#4CF59E0B")),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(7, 2, 7, 2),
+                Margin = new Thickness(0, 5, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Visibility = Visibility.Collapsed,
+                Child = lockText
+            };
+            lab.Children.Add(lockBadge);
             g.Children.Add(lab);
             Grid.SetColumn(control, 1);
             control.VerticalAlignment = VerticalAlignment.Center;
             g.Children.Add(control);
-            if (card.Children.Count > 0) card.Children.Add(new Border { Height = 1, Background = B("Line") });
+            Border div = null;
+            if (card.Children.Count > 0)
+            {
+                div = new Border { Height = 1, Background = B("Line") };
+                card.Children.Add(div);
+            }
             card.Children.Add(g);
-            return g;
+            return new RowHandle
+            {
+                Row = g,
+                Divider = div,
+                Control = control,
+                LockBadge = lockBadge,
+                LockText = lockText,
+                SearchText = (label + " " + (help ?? "")).ToLowerInvariant()
+            };
         }
 
         // A choice bound to `ini[key]`; options are "value|Label".
@@ -403,8 +587,10 @@ namespace Dagger.Launcher
                     updatingUi = true;
                     try { presetBox.SelectedIndex = 0; } finally { updatingUi = false; }
                 }
+                SyncDependencies();
             };
-            Row(card, label, help, cb);
+            var h = Row(card, label, help, cb);
+            RegisterRow(ini, key, h);
             return cb;
         }
 
@@ -423,9 +609,10 @@ namespace Dagger.Launcher
             };
             load();
             refreshers.Add(load);
-            t.Checked += delegate { if (!updatingUi) ini.Set(key, on); };
-            t.Unchecked += delegate { if (!updatingUi) ini.Set(key, off); };
-            Row(card, label, help, t);
+            t.Checked += delegate { if (!updatingUi) { ini.Set(key, on); SyncDependencies(); } };
+            t.Unchecked += delegate { if (!updatingUi) { ini.Set(key, off); SyncDependencies(); } };
+            var h = Row(card, label, help, t);
+            RegisterRow(ini, key, h);
             return t;
         }
 
@@ -458,9 +645,14 @@ namespace Dagger.Launcher
             s.ValueChanged += delegate
             {
                 val.Text = s.Value.ToString(fmt, CultureInfo.InvariantCulture);
-                if (!updatingUi) ini.Set(key, s.Value.ToString(fmt, CultureInfo.InvariantCulture));
+                if (!updatingUi)
+                {
+                    ini.Set(key, s.Value.ToString(fmt, CultureInfo.InvariantCulture));
+                    UpdatePlaySummaryCards();
+                }
             };
-            Row(card, label, help, g);
+            var h = Row(card, label, help, g);
+            RegisterRow(ini, key, h);
             return s;
         }
 
@@ -475,7 +667,10 @@ namespace Dagger.Launcher
         FrameworkElement PlayPage()
         {
             var g = new Grid();
-            var hero = new Border { CornerRadius = new CornerRadius(14), Margin = new Thickness(0, 0, 0, 18), ClipToBounds = true };
+            g.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            var hero = new Border { CornerRadius = new CornerRadius(14), Margin = new Thickness(0, 0, 0, 14), BorderBrush = B("Line"), BorderThickness = new Thickness(1), ClipToBounds = true };
             var hg = new Grid();
             hero.Child = hg;
             hero.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#120A1C"));
@@ -491,17 +686,17 @@ namespace Dagger.Launcher
             catch { }
             // Shade from the bottom-left so the title reads over the art; a neon edge glow.
             var shade = new LinearGradientBrush { StartPoint = new Point(0, 1), EndPoint = new Point(0.75, 0) };
-            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#F00B0712"), 0));
-            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#990B0712"), 0.45));
-            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#000B0712"), 1));
+            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#F20B0712"), 0));
+            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#9E0B0712"), 0.48));
+            shade.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#120B0712"), 1));
             hg.Children.Add(new Border { Background = shade });
             var edge = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
             edge.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#FF3FA4"), 0));
             edge.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#8B2BE2"), 1));
             hg.Children.Add(new Border { Height = 3, VerticalAlignment = VerticalAlignment.Bottom, Background = edge });
-            var hs = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(36, 0, 36, 30) };
-            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.1", Foreground = B("Accent"), FontSize = 12, FontWeight = FontWeights.Bold });
-            var title = new TextBlock { Text = "GTA Vi", Foreground = Brushes.White, FontSize = 64, FontWeight = FontWeights.Black, Margin = new Thickness(0, 2, 0, 8) };
+            var hs = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(34, 0, 34, 26) };
+            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.2", Foreground = B("Accent"), FontSize = 11.5, FontWeight = FontWeights.Bold });
+            var title = new TextBlock { Text = "GTA Vi", Foreground = Brushes.White, FontSize = 58, FontWeight = FontWeights.Black, Margin = new Thickness(0, 2, 0, 8) };
             title.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = (Color)ColorConverter.ConvertFromString("#FF3FA4"), BlurRadius = 28, ShadowDepth = 0, Opacity = 0.85 };
             hs.Children.Add(title);
             var chips = new WrapPanel();
@@ -510,10 +705,110 @@ namespace Dagger.Launcher
             chips.Children.Add(Chip(gpuLabel));
             chips.Children.Add(Chip(string.Format(CultureInfo.InvariantCulture, "{0}T CPU  ·  {1} GB RAM", hwInfo.Threads, hwInfo.RamGb)));
             chips.Children.Add(Chip(string.Format(CultureInfo.InvariantCulture, "{0}x{1} @ {2} Hz", hwInfo.ScreenW, hwInfo.ScreenH, hwInfo.RefreshHz)));
+            playLsChipText = new TextBlock { Foreground = B("Text"), FontSize = 12 };
+            chips.Children.Add(new Border { Background = B("Chip"), CornerRadius = new CornerRadius(20), Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(0, 0, 8, 8), Child = playLsChipText });
+            UpdatePlayLsChip();
             hs.Children.Add(chips);
+            var quickRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 10, 0, 0) };
+            quickRow.Children.Add(Action("Apply Recommended Setup", delegate { ApplyRecommended(false); SaveAll(); UpdatePlaySummaryCards(); }, true));
+            var cfgBtn = Action("Configure Graphics", delegate { ShowPage("Graphics"); }, false);
+            cfgBtn.Style = (Style)FindResource("HeroGhostButton");
+            quickRow.Children.Add(cfgBtn);
+            hs.Children.Add(quickRow);
             hg.Children.Add(hs);
             g.Children.Add(hero);
+
+            // Live 4-card configuration overview strip
+            var strip = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            for (int i = 0; i < 4; i++) strip.ColumnDefinitions.Add(new ColumnDefinition());
+            strip.Children.Add(PlayStatCard("CONSOLE PROFILE", out playProfileVal, 0, "Graphics"));
+            strip.Children.Add(PlayStatCard("UPSCALING", out playUpscalerVal, 1, "Graphics"));
+            strip.Children.Add(PlayStatCard("FRAME GENERATION", out playFgVal, 2, "Graphics"));
+            strip.Children.Add(PlayStatCard("MEMORY & PICTURE", out playMemVal, 3, "Display"));
+            Grid.SetRow(strip, 1);
+            g.Children.Add(strip);
+            UpdatePlaySummaryCards();
             return g;
+        }
+
+        Border PlayStatCard(string caption, out TextBlock valueText, int col, string targetPage)
+        {
+            valueText = new TextBlock { Foreground = B("Text"), FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 4, 0, 0) };
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock { Text = caption, Foreground = B("Accent"), FontSize = 9.5, FontWeight = FontWeights.Bold });
+            stack.Children.Add(valueText);
+            var card = new Border
+            {
+                Background = B("Card"),
+                BorderBrush = B("Line"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(14, 10, 14, 10),
+                Margin = new Thickness(col == 0 ? 0 : 6, 0, col == 3 ? 0 : 6, 0),
+                Cursor = Cursors.Hand,
+                Child = stack
+            };
+            card.MouseEnter += delegate { card.Background = B("Hover"); card.BorderBrush = B("Accent"); };
+            card.MouseLeave += delegate { card.Background = B("Card"); card.BorderBrush = B("Line"); };
+            card.MouseLeftButtonUp += delegate { ShowPage(targetPage); };
+            Grid.SetColumn(card, col);
+            return card;
+        }
+
+        void UpdatePlaySummaryCards()
+        {
+            if (playProfileVal == null) return;
+            string prof = launcher.Get("console_profile", "series-x");
+            playProfileVal.Text = string.Equals(prof, "series-s", StringComparison.OrdinalIgnoreCase) ? "Xbox Series S" : "Xbox Series X";
+
+            string up = settings.Get("upscaler", "default");
+            string effUp = string.Equals(up, "default", StringComparison.OrdinalIgnoreCase) ? HardwareProbe.BestUpscaler(hwInfo) : up.ToLowerInvariant();
+            if (effUp == "off" || effUp == "default")
+            {
+                string sc = settings.Get("scaling_mode", "default");
+                playUpscalerVal.Text = "TAAU (" + (sc == "default" ? "2/3" : sc) + ")";
+            }
+            else
+            {
+                string mode = settings.Get("upscaler_mode", "balanced");
+                string modeTitle = CultureInfo.InvariantCulture.TextInfo.ToTitleCase(mode);
+                string presetPart = "";
+                if (effUp == "dlss")
+                {
+                    string dp = launcher.Get("dlss_preset", "default");
+                    if (dp != "E" && dp != "K") dp = hwInfo.IsRtx4050 ? "K" : "E";
+                    presetPart = " · " + dp;
+                }
+                playUpscalerVal.Text = effUp.ToUpperInvariant() + " " + modeTitle + presetPart;
+            }
+
+            if (launcher.Get("ls_enabled", "0") == "1")
+            {
+                string lmode = launcher.Get("ls_fg_mode", "FIXED");
+                playFgVal.Text = string.Equals(lmode, "ADAPTIVE", StringComparison.OrdinalIgnoreCase)
+                    ? "LSFG 3.1 Adaptive " + launcher.Get("ls_fg_target", "60")
+                    : "LSFG 3.1 " + launcher.Get("ls_fg_mult", "2") + "x";
+            }
+            else
+            {
+                string fgm = settings.Get("frame_generation", "off");
+                if (fgm == "2x" || fgm == "3x" || fgm == "4x")
+                {
+                    string gen = settings.Get("frame_generator", "default");
+                    string effGen = gen == "default" ? (hwInfo.IsRtx4050 && hwInfo.HasDlssFg ? "DLSS" : "FSR") : gen.ToUpperInvariant();
+                    playFgVal.Text = effGen + " " + fgm;
+                }
+                else
+                {
+                    playFgVal.Text = "Off (Native FPS)";
+                }
+            }
+
+            string budget = launcher.Get("card_budget_mb", BudgetDefault().ToString(CultureInfo.InvariantCulture));
+            string den = launcher.Get("svgf_engine", "default");
+            string denLabel = den == "rr" ? "DLSS RR" : (den == "0" ? "Basic" : (den == "strong" ? "SVGF Ultra" : "SVGF v3.4"));
+            string gam = settings.Get("gamma", "default");
+            playMemVal.Text = budget + " MB · " + denLabel + " · G" + (gam == "default" ? "15" : gam);
         }
 
         Border Chip(string text)
@@ -544,6 +839,8 @@ namespace Dagger.Launcher
             presetBox.SelectedIndex = 0;
             presetBox.SelectionChanged += delegate { if (!updatingUi && !applyingPreset) ApplyPreset(presetBox.SelectedIndex); };
             Row(pre, "Quality preset", "Sets graphics quality and upscaling together with zero-noise defaults. Frame rate depends on the scene, resolution and available video memory.", presetBox);
+            Choice(pre, launcher, "console_profile", "Console profile", "Xbox Series X unlocks full lighting, reflections, shadows, and distant LODs with automatic 8 GB VRAM optimization. Use Series S on 6 GB cards or <16 GB RAM. Applies on restart.",
+                "series-x|Xbox Series X (Optimized - Recommended)", "series-s|Xbox Series S (Lightweight / 6 GB GPUs)");
             var recBtn = Action("Recommended for this PC", delegate { ApplyRecommended(false); }, true);
             Row(pre, "Smart recommended profile", "Analyzes your exact GPU model, DXGI VRAM budget, CPU threads, RAM, physical resolution, refresh rate, and installed upscalers for the best crisp, noise-free picture and smooth FPS.", recBtn);
             var recBox = new Border { Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10131C")), BorderBrush = B("Line"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 6, 0, 10) };
@@ -557,26 +854,43 @@ namespace Dagger.Launcher
             UpdateRecommendationSummary();
 
             var up = Section(body, "Resolution & upscaling");
-            Choice(up, settings, "scaling_mode", "Render scale", "Share of the output resolution the game renders at when native TAAU is used. 1/1 is full detail.",
-                "default|Game default (2/3)", "1/1|1/1 Native", "29/30|29/30", "14/15|14/15", "11/12|11/12", "9/10|9/10", "7/8|7/8", "5/6|5/6", "4/5|4/5", "3/4|3/4", "2/3|2/3", "1/2|1/2");
-            Choice(up, settings, "upscaler", "Upscaler", "DLSS/FSR/XeSS need their runtime files beside dagger.exe.",
+            Choice(up, settings, "upscaler", "Upscaler", "DLSS/FSR/XeSS need their runtime files beside dagger.exe. Switching to Game Default (TAAU) disables upscaler modes and Frame Generation.",
                 "default|Auto (DLSS / FSR)", "off|Game Default (TAAU)", "dlss|NVIDIA DLSS", "fsr|AMD FSR", "xess|Intel XeSS");
-            Choice(up, settings, "upscaler_mode", "Upscaler mode", null,
+            Choice(up, settings, "upscaler_mode", "Upscaler mode", "Internal render resolution ratio for DLSS / FSR / XeSS.",
                 "default|Default", "native|Native (DLAA / AA only)", "ultra quality|Ultra quality", "quality|Quality", "balanced|Balanced", "performance|Performance", "ultra performance|Ultra performance");
-            Choice(up, launcher, "dlss_preset", "DLSS model", "Auto uses Preset K (Transformer) for crisp thin lines, hair, and shadows; Preset E (CNN) is a lighter option on RTX 20/30.",
-                "default|Auto (Preset K Transformer)", "K|Preset K (Transformer)", "E|Preset E (Fast CNN, RTX 20/30)");
-            Choice(up, settings, "upscaler_sharpening", "Sharpening", null,
+            Choice(up, launcher, "dlss_preset", "DLSS model", "Auto selects Preset K (Transformer) on RTX 40/50 and fast Preset E (CNN) on RTX 20/30.",
+                "default|Auto (Hardware Matched)", "K|Preset K (Transformer)", "E|Preset E (Fast CNN, RTX 20/30)");
+            Choice(up, settings, "upscaler_sharpening", "Sharpening", "Sharpening strength applied after upscaling.",
                 "default|Default (0.2)", "off|Off", "0.1|0.1", "0.2|0.2", "0.3|0.3", "0.4|0.4", "0.5|0.5", "0.6|0.6", "0.7|0.7", "0.8|0.8", "0.9|0.9", "1|1.0");
             Choice(up, settings, "upscaler_sharpener", "DLSS sharpener", "Sharpening filter used with DLSS: AMD RCAS (anti-ringing + denoise, default) or AMD CAS (contrast-adaptive micro-contrast).",
                 "default|Default (RCAS)", "rcas|AMD RCAS (Recommended)", "cas|AMD CAS");
-            Choice(up, settings, "taa", "Anti-aliasing", null, "default|Default", "0|Off", "1|TAA", "2|TAA high");
+            Choice(up, settings, "scaling_mode", "Native TAAU render scale", "Share of the output resolution the game renders at when Game Default (TAAU) is selected.",
+                "default|Game default (2/3)", "1/1|1/1 Native", "29/30|29/30", "14/15|14/15", "11/12|11/12", "9/10|9/10", "7/8|7/8", "5/6|5/6", "4/5|4/5", "3/4|3/4", "2/3|2/3", "1/2|1/2");
+            Choice(up, settings, "taa", "Anti-aliasing", "Engine temporal anti-aliasing level.", "default|Default", "0|Off", "1|TAA", "2|TAA high");
 
             var fg = Section(body, "Frame generation");
-            Choice(fg, settings, "frame_generation", "Frame generation", "Adds generated frames between rendered frames (FSR is 2x; DLSS 4 / Intel Arc XeSS support up to 4x).", "default|Off (default)", "off|Off", "2x|2x", "3x|3x (DLSS / Arc)", "4x|4x (DLSS / Arc)");
+            Choice(fg, settings, "frame_generation", "In-game Frame Generation", "Adds generated frames between rendered frames (FSR is 2x; DLSS 4 / Intel Arc XeSS support up to 4x). Mutually exclusive with Lossless Scaling.",
+                "default|Off (default)", "off|Off", "2x|2x", "3x|3x (DLSS / Arc)", "4x|4x (DLSS / Arc)");
             Choice(fg, settings, "frame_generator", "Generator", "AMD FSR works on every graphics card. NVIDIA DLSS needs an RTX 40/50 card. Intel XeSS is 2x on NVIDIA/AMD.", "default|Automatic", "fsr|AMD FSR", "dlss|NVIDIA DLSS", "xess|Intel XeSS");
             Toggle(fg, launcher, "fg_guard", "FSR interpolation guard",
-                "Corrects displaced background pixels near vehicles in compatible FSR 2x frames. Turn off to compare while keeping frame generation enabled.",
+                "Corrects displaced background pixels near vehicles in compatible FSR 2x frames. Applies to AMD FSR 2x only.",
                 "1", "0", true);
+            Row(fg, "Lossless Scaling (LSFG 3.1)", "External optical-flow 2x / 3x / Adaptive frame generation. Turn off in-game Frame Generation first if you want to enable Lossless Scaling.",
+                Action("Open Lossless Scaling tab", delegate { ShowPage("Lossless Scaling"); }, false));
+
+            var dn = Section(body, "Denoiser & anti-noise pipeline");
+            Choice(dn, launcher, "svgf_engine", "Denoiser engine", "Dedicated G-Buffer SVGF v3.4 denoiser separates surface textures from noisy RT lighting and shadows (~1.0 ms). NVIDIA Ray Reconstruction requires DLSS and replaces the shadow/contact filters.",
+                "default|Dagger SVGF Engine (Recommended)", "strong|Dagger SVGF Ultra Clean", "rr|NVIDIA DLSS Ray Reconstruction (AI)", "0|Off (Basic filter only)");
+            Choice(dn, launcher, "wheel_stabilize", "Wheel motion stabilizer", "Stabilizes spinning vehicle tire/rim motion vectors to rigid body velocity before SVGF, DLSS, and FSR 3.1 FG to eliminate wheel blur and tearing.",
+                "default|On (Recommended)", "0|Off");
+            Choice(dn, launcher, "shadow_denoise", "Shadow noise filter", "Temporal reduces flicker in sun shadows. Try Spatial if moving shadows leave trails. Classic uses the previous filter.",
+                "default|Temporal (default)", "spatial|Spatial", "classic|Classic", "0|Off");
+            Choice(dn, launcher, "shadow_glints", "Isolated highlights", "Reduces isolated bright specks before upscaling in Temporal and Spatial modes. Keep original preserves tiny reflections.",
+                "default|Reduce (default)", "0|Keep original");
+            Choice(dn, launcher, "contact_light", "Contact lighting", "For DLSS Super Resolution in HDR. Reduces grain and color speckle in dark shadows and floor reflections. Motion also corrects moving edges after upscaling.",
+                "default|Motion (default)", "spatial|Spatial only", "0|Off");
+            Choice(dn, launcher, "shader_set", "Shader set", "Stable: the most exact shaders (best picture, default). Fast: hand-tuned ones (a few FPS more, less exact foliage, skin and lighting).",
+                "default|Stable (default)", "fast|Fast");
             var det = Section(body, "Detail");
             Choice(det, settings, "texture_detail", "Texture detail", "Full requests the original detail. Streaming can still reduce distant textures when memory is tight.",
                 "default|Default (Full)", "full|Full", "1 level down|1 level down", "2 levels down|2 levels down");
@@ -607,126 +921,758 @@ namespace Dagger.Launcher
             return page;
         }
 
+        FrameworkElement LosslessScalingPage()
+        {
+            StackPanel body;
+            var page = Page("Lossless Scaling", "Optical-flow Frame Generation (LSFG 3.1 Fixed 2x/3x/4x & Adaptive) and spatial scaling (LS1 / FSR / NIS / Integer). Installs directly from your Lossless Scaling ZIP or links your existing install, auto-syncs the dagger.exe profile, and disables conflicting in-game FG automatically.", out body);
+
+            var inst = Section(body, "Installation & profile");
+            var statusBox = new Border { Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#10131C")), BorderBrush = B("Line"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 6, 0, 10) };
+            var statusStack = new StackPanel();
+            lsStatusTitle = new TextBlock { Foreground = B("Text"), FontSize = 13, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap };
+            lsStatusDetail = new TextBlock { Foreground = B("Dim"), FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+            statusStack.Children.Add(lsStatusTitle);
+            statusStack.Children.Add(lsStatusDetail);
+            statusBox.Child = statusStack;
+            inst.Children.Add(statusBox);
+
+            var btnBar = new WrapPanel { Margin = new Thickness(0, 2, 0, 10) };
+            lsInstallBtn = Action("Install from ZIP", InstallLosslessAutoOrBrowse, true);
+            var browseBtn = Action("Browse ZIP / EXE...", BrowseLosslessZipOrExe, false);
+            lsOpenBtn = Action("Open Lossless Scaling", OpenLosslessUi, false);
+            var presetBtn = Action("Apply Optimal GTA Vi Preset", ApplyLosslessOptimalPreset, true);
+            lsUninstallBtn = Action("Uninstall local", UninstallLosslessLocal, false);
+            lsInstallBtn.Margin = new Thickness(0, 0, 8, 8);
+            browseBtn.Margin = new Thickness(0, 0, 8, 8);
+            lsOpenBtn.Margin = new Thickness(0, 0, 8, 8);
+            presetBtn.Margin = new Thickness(0, 0, 8, 8);
+            lsUninstallBtn.Margin = new Thickness(0, 0, 0, 8);
+            btnBar.Children.Add(lsInstallBtn);
+            btnBar.Children.Add(browseBtn);
+            btnBar.Children.Add(lsOpenBtn);
+            btnBar.Children.Add(presetBtn);
+            btnBar.Children.Add(lsUninstallBtn);
+            inst.Children.Add(btnBar);
+
+            var act = Section(body, "Activation & game coordination");
+            var lsEnableToggle = Toggle(act, launcher, "ls_enabled", "Enable Lossless Scaling on Play",
+                "Automatically turns off in-game FSR/XeSS Frame Generation, enforces Borderless Fullscreen and Motion Blur Off, syncs the dagger.exe profile, and launches Lossless Scaling minimized to tray.",
+                "1", "0", false);
+            lsEnableToggle.Checked += delegate
+            {
+                if (updatingUi) return;
+                Status("Lossless Scaling active: in-game Frame Gen locked off, Borderless Fullscreen & Motion Blur Off enforced.");
+            };
+            lsEnableToggle.Unchecked += delegate
+            {
+                if (updatingUi) return;
+                Status("Lossless Scaling disabled on launch. In-game Frame Generation unlocked.");
+            };
+            Toggle(act, launcher, "ls_auto_scale", "Auto-scale GTA Vi window",
+                "Hooks dagger.exe automatically after launch (no need to press Ctrl+Alt+S manually).",
+                "1", "0", true);
+            Choice(act, launcher, "ls_auto_delay", "Auto-scale delay",
+                "Seconds to wait after dagger.exe takes focus before Lossless Scaling attaches.",
+                "default|4 seconds (Recommended)", "2|2 seconds", "3|3 seconds", "4|4 seconds", "5|5 seconds", "6|6 seconds", "8|8 seconds");
+            Toggle(act, launcher, "ls_close_on_exit", "Close Lossless Scaling when game exits",
+                "Automatically stops the Lossless Scaling tray process launched by Dagger Launcher after you close GTA Vi.",
+                "1", "0", true);
+            Choice(act, settings, "frame_rate", "Game base FPS cap (LSFG pacing)",
+                "30 FPS cap pairs cleanly with Fixed 2x for 60 FPS with steady pacing.",
+                "default|Game default (30)", "20|20 FPS", "30|30 FPS (Recommended)", "40|40 FPS", "60|60 FPS");
+
+            var lfg = Section(body, "LSFG 3.1 Frame Generation");
+            Choice(lfg, launcher, "ls_fg_engine", "LSFG model",
+                "LSFG 3.1 offers the cleanest optical flow around cars, wheels, and foliage.",
+                "LSFG3|LSFG 3.1 (Recommended)", "LSFG2|LSFG 2.3 (Legacy)", "LSFG1|LSFG 1.1", "Off|Off (Scaling only)");
+            Choice(lfg, launcher, "ls_fg_mode", "Generation mode",
+                "Fixed 2x is strongly recommended: 1 generated frame per real frame keeps picture sharp without Jell-O warping. Adaptive 60 at ~18-20 raw FPS generates 3x+ fake frames and looks soft.",
+                "FIXED|Fixed Multiplier (2x Recommended)", "ADAPTIVE|Adaptive (Target FPS)");
+            Choice(lfg, launcher, "ls_fg_mult", "Fixed multiplier",
+                "Used in Fixed mode. 2x gives the cleanest image and lowest input lag.",
+                "2|2x (Recommended)", "3|3x", "4|4x");
+            Choice(lfg, launcher, "ls_fg_target", "Adaptive target FPS",
+                "Used in Adaptive mode (recommended only when base FPS stays above 28-30).",
+                "60|60 FPS", "75|75 FPS", "90|90 FPS", "120|120 FPS", "144|144 FPS");
+            SliderRow(lfg, launcher, "ls_flow_scale", "Flow scale (%)",
+                "Optical-flow detail resolution. 65% gives crisp edges without doughy warping at 3440x1440 / 1440p; 75-100% for 1080p.",
+                25, 100, 5, 65, "0");
+            Toggle(lfg, launcher, "ls_perf_mode", "Performance mode (lower quality, lighter GPU)",
+                "Off (Balanced) is recommended to prevent soft/wobbly warping around cars and characters. Turn On only if GPU headroom is very tight.",
+                "1", "0", false);
+
+            var cap = Section(body, "Scaling, capture & sync");
+            Choice(cap, launcher, "ls_scaling_type", "Spatial scaling",
+                "Keep Off while in-game DLSS / FSR / XeSS is active (avoids double upscaling). Use LS1 / FSR / NIS only if running the game in a smaller window.",
+                "Off|Off (Recommended with DLSS/FSR)", "LS1|LS1", "FSR|AMD FSR 1", "NIS|NVIDIA Image Scaling", "BicubicCAS|Bicubic CAS", "Integer|Integer Scaling");
+            Choice(cap, launcher, "ls_capture_api", "Capture API",
+                "DXGI (Recommended) preserves exact game colors and brightness with lowest latency. Avoid WGC with RTX Dynamic Vibrance as WGC can blow out highlights and colors.",
+                "DXGI|DXGI (Recommended — accurate colors)", "WGC|WGC (Windows 11 DWM)", "GDI|GDI");
+            Choice(cap, launcher, "ls_queue_target", "Queue target",
+                "0 minimizes input lag and sluggishness (Recommended). 1 increases smoothness slightly with extra latency.",
+                "0|0 (Lowest latency, Recommended)", "1|1 (Balanced)", "2|2 (Maximum smoothness)");
+            Choice(cap, launcher, "ls_max_latency", "Max frame latency",
+                "1 eliminates 2 extra frames of input lag (Recommended). Increase to 2-3 only if micro-stutter occurs.",
+                "1|1 (Lowest lag, Recommended)", "2|2", "3|3 (Default)");
+            Choice(cap, launcher, "ls_sync_mode", "Sync mode",
+                "Default works cleanly with G-Sync/FreeSync and avoids jitter. Off (Allow Tearing) lowers latency slightly.",
+                "DEFAULT|Default (Recommended)", "OFF|Off — Allow Tearing", "VSYNC|VSync", "VSYNC2|1/2 VSync", "VSYNC3|1/3 VSync");
+            Choice(cap, launcher, "ls_hdr_support", "HDR support (Windows HDR color match)",
+                "Auto detects Windows HDR live and enables Lossless Scaling HDR Support whenever Windows HDR is ON — essential to prevent blown-out / unstable colors even in SDR games.",
+                "auto|Auto (Detect Windows HDR — Recommended)", "1|Always On", "0|Always Off");
+            Toggle(cap, launcher, "ls_gsync", "G-Sync / FreeSync (VRR) support",
+                "Keeps variable refresh rate synchronized while Lossless Scaling presents generated frames.",
+                "1", "0", true);
+            Toggle(cap, launcher, "ls_draw_fps", "Draw Lossless Scaling FPS counter",
+                "Shows base / generated FPS overlay (e.g. 24 / 60) in the top-left corner.",
+                "1", "0", true);
+
+            UpdateLosslessUi();
+            return page;
+        }
+
+        void RefreshControls()
+        {
+            foreach (var r in refreshers) r();
+            SyncDependencies();
+        }
+
+        // Centralized conflict & dependency manager: disables and clearly labels any
+        // conflicting or irrelevant option across all tabs, and keeps contradictory
+        // features mutually exclusive automatically.
+        void SyncDependencies()
+        {
+            if (syncingDeps) return;
+            syncingDeps = true;
+            bool changedIni = false;
+            try
+            {
+                // 1. Resolve upscaler state
+                string upRaw = settings.Get("upscaler", "default").ToLowerInvariant();
+                bool taauOnly = upRaw == "off";
+                string effUp = upRaw == "default" ? HardwareProbe.BestUpscaler(hwInfo) : upRaw;
+                bool isDlss = !taauOnly && effUp == "dlss";
+
+                // 2. Resolve Lossless Scaling vs In-Game Frame Generation mutual exclusion
+                bool lsInstalled = !string.IsNullOrEmpty(LosslessScaling.FindExe(launcher));
+                bool lsOn = launcher.Get("ls_enabled", "0") == "1";
+                if (lsOn && !lsInstalled)
+                {
+                    launcher.Set("ls_enabled", "0");
+                    lsOn = false;
+                    changedIni = true;
+                }
+
+                string fgRaw = settings.Get("frame_generation", "default").ToLowerInvariant();
+                bool inGameFgOn = fgRaw == "2x" || fgRaw == "3x" || fgRaw == "4x";
+
+                // TAAU cannot run in-game FG
+                if (taauOnly && inGameFgOn)
+                {
+                    settings.Set("frame_generation", "off");
+                    inGameFgOn = false;
+                    changedIni = true;
+                }
+                // Mutually exclusive: Lossless Scaling ON forces in-game FG off + borderless + motion blur off
+                if (lsOn)
+                {
+                    if (inGameFgOn) { settings.Set("frame_generation", "off"); inGameFgOn = false; changedIni = true; }
+                    if (!string.Equals(settings.Get("display_mode", "default"), "borderless", StringComparison.OrdinalIgnoreCase))
+                    {
+                        settings.Set("display_mode", "borderless");
+                        changedIni = true;
+                    }
+                    if (!string.Equals(settings.Get("motion_blur", "default"), "off", StringComparison.OrdinalIgnoreCase))
+                    {
+                        settings.Set("motion_blur", "off");
+                        changedIni = true;
+                    }
+                }
+
+                // 3. Denoiser (Ray Reconstruction requires DLSS)
+                string svgf = launcher.Get("svgf_engine", "default").ToLowerInvariant();
+                if (svgf == "rr" && (!isDlss || !hwInfo.IsNvidiaRtx))
+                {
+                    launcher.Set("svgf_engine", "default");
+                    svgf = "default";
+                    changedIni = true;
+                }
+
+                // 4. Debug mode -> GPU timings dependency
+                string debugMode = launcher.Get("debug_mode", "default").ToLowerInvariant();
+                bool debugOn = debugMode == "1" || debugMode == "full" || debugMode == "validation";
+                if (!debugOn && launcher.Get("gpu_timings", "0") == "1")
+                {
+                    launcher.Set("gpu_timings", "0");
+                    changedIni = true;
+                }
+
+                if (changedIni)
+                {
+                    foreach (var r in refreshers) r();
+                }
+
+                // --- Apply visual enabled/disabled states & clear inline badges ---
+
+                // Resolution & Upscaling
+                SetRowState("s:scaling_mode", taauOnly, "Disabled: Overridden by active Upscaler mode (switch Upscaler to TAAU to use)");
+                SetRowState("s:upscaler_mode", !taauOnly, "Disabled: Requires DLSS, FSR or XeSS upscaler");
+                SetRowState("s:upscaler_sharpening", !taauOnly, "Disabled: Requires DLSS, FSR or XeSS upscaler");
+
+                bool sharpOff = string.Equals(settings.Get("upscaler_sharpening", "default"), "off", StringComparison.OrdinalIgnoreCase);
+                if (!hwInfo.IsNvidiaRtx)
+                    SetRowState("l:dlss_preset", false, "Disabled: Requires an NVIDIA RTX GPU");
+                else if (!isDlss)
+                    SetRowState("l:dlss_preset", false, "Disabled: Only applies when NVIDIA DLSS is selected");
+                else
+                    SetRowState("l:dlss_preset", true, null);
+
+                if (taauOnly)
+                    SetRowState("s:upscaler_sharpener", false, "Disabled: Requires NVIDIA DLSS upscaler");
+                else if (!isDlss)
+                    SetRowState("s:upscaler_sharpener", false, "Disabled: Only applies to NVIDIA DLSS (FSR uses its own RCAS)");
+                else if (sharpOff)
+                    SetRowState("s:upscaler_sharpener", false, "Disabled: Sharpening is set to Off");
+                else
+                    SetRowState("s:upscaler_sharpener", true, null);
+
+                // In-Game Frame Generation vs Lossless Scaling
+                if (lsOn)
+                {
+                    SetRowState("s:frame_generation", false, "Locked: Turn off Lossless Scaling first (prevents double Frame Gen)");
+                    SetRowState("s:frame_generator", false, "Locked: In-game Frame Generation is off while Lossless Scaling is active");
+                    SetRowState("l:fg_guard", false, "Locked: Only used with in-game AMD FSR 2x");
+                }
+                else if (taauOnly)
+                {
+                    SetRowState("s:frame_generation", false, "Disabled: Requires DLSS, FSR or XeSS upscaler");
+                    SetRowState("s:frame_generator", false, "Disabled: In-game Frame Generation is Off");
+                    SetRowState("l:fg_guard", false, "Disabled: In-game Frame Generation is Off");
+                }
+                else
+                {
+                    SetRowState("s:frame_generation", true, null);
+                    SetRowState("s:frame_generator", inGameFgOn, "Disabled: Enable in-game Frame Generation first");
+                    string genRaw = settings.Get("frame_generator", "default").ToLowerInvariant();
+                    string effGen = genRaw == "default" ? (hwInfo.IsRtx4050 && hwInfo.HasDlssFg ? "dlss" : "fsr") : genRaw;
+                    if (!inGameFgOn)
+                        SetRowState("l:fg_guard", false, "Disabled: Enable in-game Frame Generation first");
+                    else if (effGen != "fsr")
+                        SetRowState("l:fg_guard", false, "Disabled: Only applies to AMD FSR 2x generator");
+                    else
+                        SetRowState("l:fg_guard", true, null);
+                }
+
+                // Lossless Scaling tab controls
+                if (!lsInstalled)
+                    SetRowState("l:ls_enabled", false, "Disabled: Install or link Lossless Scaling above first");
+                else if (inGameFgOn)
+                    SetRowState("l:ls_enabled", false, "Locked: Turn off in-game Frame Generation on Graphics tab first");
+                else
+                    SetRowState("l:ls_enabled", true, null);
+
+                string lsAutoOffReason = "Disabled: Enable Lossless Scaling on Play first";
+                SetRowState("l:ls_auto_scale", lsOn, lsAutoOffReason);
+                bool lsAutoScale = launcher.Get("ls_auto_scale", "1") != "0";
+                SetRowState("l:ls_auto_delay", lsOn && lsAutoScale, lsOn ? "Disabled: Auto-scale GTA Vi window is Off" : lsAutoOffReason);
+                SetRowState("l:ls_close_on_exit", lsOn, lsAutoOffReason);
+
+                SetRowState("l:ls_fg_engine", lsOn, lsAutoOffReason);
+                bool lsFgEngineOn = !string.Equals(launcher.Get("ls_fg_engine", "LSFG3"), "Off", StringComparison.OrdinalIgnoreCase);
+                string lsFgOffReason = lsOn ? "Disabled: LSFG model is set to Off (Scaling only)" : lsAutoOffReason;
+                SetRowState("l:ls_fg_mode", lsOn && lsFgEngineOn, lsFgOffReason);
+                bool lsAdaptive = string.Equals(launcher.Get("ls_fg_mode", "FIXED"), "ADAPTIVE", StringComparison.OrdinalIgnoreCase);
+                SetRowState("l:ls_fg_mult", lsOn && lsFgEngineOn && !lsAdaptive, !lsOn ? lsAutoOffReason : (!lsFgEngineOn ? lsFgOffReason : "Disabled: Only used in Fixed Multiplier mode"));
+                SetRowState("l:ls_fg_target", lsOn && lsFgEngineOn && lsAdaptive, !lsOn ? lsAutoOffReason : (!lsFgEngineOn ? lsFgOffReason : "Disabled: Only used in Adaptive Target FPS mode"));
+                SetRowState("l:ls_flow_scale", lsOn && lsFgEngineOn, lsFgOffReason);
+                SetRowState("l:ls_perf_mode", lsOn && lsFgEngineOn, lsFgOffReason);
+
+                SetRowState("l:ls_scaling_type", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_capture_api", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_queue_target", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_max_latency", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_sync_mode", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_hdr_support", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_gsync", lsOn, lsAutoOffReason);
+                SetRowState("l:ls_draw_fps", lsOn, lsAutoOffReason);
+
+                // Denoiser & Anti-Noise pipeline dependencies
+                bool rrActive = svgf == "rr";
+                SetRowState("l:shadow_denoise", !rrActive, "Disabled: Handled automatically by NVIDIA Ray Reconstruction");
+                string shMode = launcher.Get("shadow_denoise", "default").ToLowerInvariant();
+                bool glintsSupported = !rrActive && (shMode == "default" || shMode == "spatial");
+                SetRowState("l:shadow_glints", glintsSupported, rrActive
+                    ? "Disabled: Handled automatically by NVIDIA Ray Reconstruction"
+                    : "Disabled: Only applies to Temporal or Spatial shadow filter");
+
+                if (rrActive)
+                    SetRowState("l:contact_light", false, "Disabled: Handled automatically by NVIDIA Ray Reconstruction");
+                else if (!isDlss)
+                    SetRowState("l:contact_light", false, "Disabled: Only applies to NVIDIA DLSS Super Resolution");
+                else
+                    SetRowState("l:contact_light", true, null);
+
+                // Motion blur sub-options
+                bool mbOn = !string.Equals(settings.Get("motion_blur", "default"), "off", StringComparison.OrdinalIgnoreCase);
+                SetRowState("s:motion_blur", !lsOn, "Locked: Must stay Off while Lossless Scaling optical flow is active");
+                SetRowState("s:motion_blur_limit", mbOn && !lsOn, "Disabled: Motion blur is Off");
+                SetRowState("s:motion_blur_scale", mbOn && !lsOn, "Disabled: Motion blur is Off");
+
+                // Display: Window mode, Reflex, RTX Dynamic Vibrance
+                SetRowState("s:display_mode", !lsOn, "Locked: Borderless Fullscreen is required for Lossless Scaling capture");
+                SetRowState("s:reflex", hwInfo.IsNvidiaRtx, "Disabled: Requires an NVIDIA RTX GPU");
+
+                if (!hwInfo.IsNvidiaRtx)
+                {
+                    SetRowState("l:rtx_dynamic_vibrance", false, "Disabled: Requires an NVIDIA RTX GPU (use In-Game Vibrance below)");
+                    SetRowState("l:rtx_vibrance_intensity", false, "Disabled: Requires an NVIDIA RTX GPU");
+                    SetRowState("l:rtx_vibrance_saturation", false, "Disabled: Requires an NVIDIA RTX GPU");
+                }
+                else if (lsOn)
+                {
+                    SetRowState("l:rtx_dynamic_vibrance", false, "Auto-bypassed: Disabled while Lossless Scaling overlay is active (prevents color pulsing)");
+                    SetRowState("l:rtx_vibrance_intensity", false, "Auto-bypassed while Lossless Scaling is active");
+                    SetRowState("l:rtx_vibrance_saturation", false, "Auto-bypassed while Lossless Scaling is active");
+                }
+                else
+                {
+                    SetRowState("l:rtx_dynamic_vibrance", true, null);
+                    bool rtxVibOn = launcher.Get("rtx_dynamic_vibrance", "default") != "0";
+                    SetRowState("l:rtx_vibrance_intensity", rtxVibOn, "Disabled: RTX Dynamic Vibrance is Off");
+                    SetRowState("l:rtx_vibrance_saturation", rtxVibOn, "Disabled: RTX Dynamic Vibrance is Off");
+                }
+
+                // Advanced: Debug logging & GPU timings
+                SetRowState("l:gpu_timings", debugOn, "Disabled: Enable Standard or Full Debug mode first");
+                SetRowState("l:game_log", !debugOn, "Auto-enabled: Already active under Debug mode");
+
+                UpdatePlayLsChip();
+                UpdatePlaySummaryCards();
+            }
+            finally
+            {
+                syncingDeps = false;
+            }
+        }
+
+        void UpdatePlayLsChip()
+        {
+            if (playLsChipText == null) return;
+            bool enabled = launcher.Get("ls_enabled", "0") == "1";
+            string exe = LosslessScaling.FindExe(launcher);
+            if (enabled && !string.IsNullOrEmpty(exe))
+            {
+                string mode = launcher.Get("ls_fg_mode", "FIXED");
+                string detail = string.Equals(mode, "ADAPTIVE", StringComparison.OrdinalIgnoreCase)
+                    ? "Adaptive " + launcher.Get("ls_fg_target", "60") + " FPS"
+                    : launcher.Get("ls_fg_mult", "2") + "x";
+                playLsChipText.Text = "LSFG 3.1  ·  " + detail;
+            }
+            else if (!string.IsNullOrEmpty(exe))
+            {
+                playLsChipText.Text = "Lossless Scaling  ·  Installed";
+            }
+            else if (LosslessScaling.FindInstallerZip() != null)
+            {
+                playLsChipText.Text = "Lossless Scaling  ·  ZIP Ready";
+            }
+            else
+            {
+                playLsChipText.Text = "Lossless Scaling  ·  Not Installed";
+            }
+        }
+
+        void UpdateLosslessUi()
+        {
+            UpdatePlayLsChip();
+            if (lsStatusTitle == null) return;
+            string exe = LosslessScaling.FindExe(launcher);
+            string zip = LosslessScaling.FindInstallerZip();
+            bool localInstall = !string.IsNullOrEmpty(exe) && exe.StartsWith(LosslessScaling.InstallDir, StringComparison.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrEmpty(exe))
+            {
+                string ver = LosslessScaling.GetInstalledVersion(exe);
+                string winHdrState = LosslessScaling.IsWindowsHdrEnabled() ? "Windows HDR: ON (auto-matched)" : "Windows HDR: OFF (SDR)";
+                lsStatusTitle.Text = "Installed — Lossless Scaling " + ver + (localInstall ? " (Local DaggerPort install)" : " (External install)") + "  ·  " + winHdrState;
+                lsStatusDetail.Text = "Executable: " + exe + "\nProfile sync target: " + LosslessScaling.SettingsXmlPath + "  ->  " + LosslessScaling.ResolveGameExe();
+                if (lsInstallBtn != null) lsInstallBtn.Content = zip != null ? "Reinstall from " + Path.GetFileName(zip) : "Reinstall from ZIP...";
+                if (lsOpenBtn != null) lsOpenBtn.IsEnabled = true;
+                if (lsUninstallBtn != null) lsUninstallBtn.Visibility = localInstall ? Visibility.Visible : Visibility.Collapsed;
+            }
+            else if (zip != null)
+            {
+                lsStatusTitle.Text = "Ready to install — detected " + Path.GetFileName(zip);
+                lsStatusDetail.Text = "Archive: " + zip + "\nClick \"Install from ZIP\" to extract cleanly into tools\\LosslessScaling and configure the DaggerPort profile automatically.";
+                if (lsInstallBtn != null) lsInstallBtn.Content = "Install " + Path.GetFileName(zip);
+                if (lsOpenBtn != null) lsOpenBtn.IsEnabled = false;
+                if (lsUninstallBtn != null) lsUninstallBtn.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                lsStatusTitle.Text = "Not installed";
+                lsStatusDetail.Text = "Place Lossless-Scaling-3.3.zip beside DaggerLauncher.exe or click \"Browse ZIP / EXE...\" to install from a ZIP archive or link your Steam LosslessScaling.exe.";
+                if (lsInstallBtn != null) lsInstallBtn.Content = "Install from ZIP...";
+                if (lsOpenBtn != null) lsOpenBtn.IsEnabled = false;
+                if (lsUninstallBtn != null) lsUninstallBtn.Visibility = Visibility.Collapsed;
+            }
+            if (!syncingDeps) SyncDependencies();
+        }
+
+        void EnforceLosslessGameCompatibility()
+        {
+            settings.Set("frame_generation", "off");
+            settings.Set("display_mode", "borderless");
+            settings.Set("motion_blur", "off");
+            RefreshControls();
+        }
+
+        void ApplyLosslessOptimalPreset()
+        {
+            string exe = LosslessScaling.FindExe(launcher);
+            if (string.IsNullOrEmpty(exe))
+            {
+                string zip = LosslessScaling.FindInstallerZip();
+                if (zip != null)
+                {
+                    InstallLosslessZipAsync(zip, true);
+                    return;
+                }
+                Status("Install Lossless Scaling first (click Install from ZIP or Browse ZIP / EXE).");
+                return;
+            }
+            ApplyLosslessOptimalSettingsCore();
+        }
+
+        void ApplyLosslessOptimalSettingsCore()
+        {
+            bool highRes = hwInfo.ScreenW >= 2560 || hwInfo.ScreenH >= 1440;
+            launcher.Set("ls_enabled", "1");
+            launcher.Set("ls_fg_engine", "LSFG3");
+            launcher.Set("ls_fg_mode", "FIXED");
+            launcher.Set("ls_fg_mult", "2");
+            launcher.Set("ls_fg_target", "60");
+            launcher.Set("ls_flow_scale", highRes ? "65" : "75");
+            launcher.Set("ls_perf_mode", "0");
+            launcher.Set("ls_scaling_type", "Off");
+            launcher.Set("ls_capture_api", LosslessScaling.IsWindowsHdrEnabled() ? "WGC" : "DXGI");
+            launcher.Set("ls_hdr_support", "auto");
+            launcher.Set("ls_queue_target", "0");
+            launcher.Set("ls_max_latency", "1");
+            launcher.Set("ls_sync_mode", "DEFAULT");
+            launcher.Set("ls_auto_scale", "1");
+            launcher.Set("ls_auto_delay", "4");
+            launcher.Set("ls_gsync", "1");
+            launcher.Set("ls_draw_fps", "1");
+            launcher.Set("ls_close_on_exit", "1");
+
+            // Coordinate real settings.ini keys for crisp optical flow & zero double-FG.
+            settings.Set("frame_generation", "off");
+            settings.Set("display_mode", "borderless");
+            settings.Set("motion_blur", "off");
+            settings.Set("sync_interval", "default");
+            settings.Set("frame_rate", "30");
+
+            RefreshControls();
+            SaveAll();
+            string err;
+            bool winHdr = LosslessScaling.IsWindowsHdrEnabled();
+            string api = winHdr ? "WGC" : "DXGI";
+            if (LosslessScaling.SyncProfile(launcher, settings, out err))
+                Status("Optimal Lossless Scaling LSFG 3.1 preset applied (Fixed 2x, " + api + (winHdr ? " + HDR Support" : "") + ", Flow " + (highRes ? "65%" : "75%") + ", Latency 1, in-game FG off).");
+            else
+                Status("Preset saved, but Settings.xml sync failed: " + err);
+            UpdateLosslessUi();
+        }
+
+        void InstallLosslessAutoOrBrowse()
+        {
+            if (lsInstalling) { Status("Lossless Scaling installation is already in progress."); return; }
+            string zip = LosslessScaling.FindInstallerZip();
+            if (zip != null)
+            {
+                InstallLosslessZipAsync(zip, false);
+                return;
+            }
+            BrowseLosslessZipOrExe();
+        }
+
+        void BrowseLosslessZipOrExe()
+        {
+            if (lsInstalling) { Status("Lossless Scaling installation is already in progress."); return; }
+            var dlg = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Select Lossless Scaling ZIP archive or LosslessScaling.exe",
+                Filter = "Lossless Scaling (*.zip;LosslessScaling.exe)|*.zip;LosslessScaling.exe|ZIP Archives (*.zip)|*.zip|Executable (*.exe)|*.exe"
+            };
+            if (dlg.ShowDialog() != true) return;
+            string picked = dlg.FileName;
+            if (picked.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                launcher.Set("ls_exe_path", picked);
+                SaveAll();
+                string err;
+                LosslessScaling.SyncProfile(launcher, settings, out err);
+                UpdateLosslessUi();
+                Status("Linked existing Lossless Scaling: " + picked);
+            }
+            else
+            {
+                InstallLosslessZipAsync(picked, false);
+            }
+        }
+
+        void InstallLosslessZipAsync(string zipPath, bool applyPresetAfter)
+        {
+            lsInstalling = true;
+            if (lsInstallBtn != null) lsInstallBtn.IsEnabled = false;
+            Status("Installing Lossless Scaling from " + Path.GetFileName(zipPath) + "...");
+            System.Threading.Tasks.Task.Factory.StartNew(delegate
+            {
+                string exe, err;
+                bool ok = LosslessScaling.InstallFromZip(zipPath, launcher, out exe, out err);
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    lsInstalling = false;
+                    if (lsInstallBtn != null) lsInstallBtn.IsEnabled = true;
+                    if (!ok)
+                    {
+                        Status("Lossless Scaling install failed: " + err);
+                        UpdateLosslessUi();
+                        return;
+                    }
+                    if (applyPresetAfter)
+                    {
+                        ApplyLosslessOptimalSettingsCore();
+                    }
+                    else
+                    {
+                        SaveAll();
+                        string syncErr;
+                        LosslessScaling.SyncProfile(launcher, settings, out syncErr);
+                        UpdateLosslessUi();
+                        Status("Lossless Scaling installed and DaggerPort profile synced.");
+                    }
+                }));
+            });
+        }
+
+        void OpenLosslessUi()
+        {
+            SaveAll();
+            string err;
+            if (LosslessScaling.OpenUi(launcher, settings, out err))
+                Status("Opened Lossless Scaling.");
+            else
+                Status("Could not open Lossless Scaling: " + err);
+        }
+
+        void UninstallLosslessLocal()
+        {
+            if (lsInstalling) return;
+            string err;
+            if (LosslessScaling.UninstallLocal(launcher, out err))
+            {
+                RefreshControls();
+                SaveAll();
+                UpdateLosslessUi();
+                Status("Local Lossless Scaling removed.");
+            }
+            else
+            {
+                Status("Uninstall failed: " + err);
+            }
+        }
+
         static readonly string[] QOpts = { "default|Default", "low|Low", "medium|Medium", "high|High", "ultra|Ultra" };
         static readonly string[] SwOpts = { "default|Default", "off|Off", "on|On" };
+
+        void ApplyEngineFilter(string query)
+        {
+            string q = (query ?? "").Trim().ToLowerInvariant();
+            for (int i = 0; i < engineFilterRows.Count; i++)
+            {
+                var h = engineFilterRows[i];
+                bool match = q.Length == 0 || (h.SearchText != null && h.SearchText.IndexOf(q, StringComparison.Ordinal) >= 0);
+                h.Row.Visibility = match ? Visibility.Visible : Visibility.Collapsed;
+                if (h.Divider != null) h.Divider.Visibility = match ? Visibility.Visible : Visibility.Collapsed;
+            }
+            for (int i = 0; i < engineSectionCards.Count; i++)
+            {
+                var card = engineSectionCards[i];
+                var sp = card.Child as StackPanel;
+                bool anyVisible = false;
+                if (sp != null)
+                {
+                    bool seenFirst = false;
+                    foreach (UIElement child in sp.Children)
+                    {
+                        var g = child as Grid;
+                        if (g != null && g.Visibility == Visibility.Visible)
+                        {
+                            anyVisible = true;
+                            if (!seenFirst) seenFirst = true;
+                        }
+                    }
+                    // Hide leading divider before the first visible row in a filtered section
+                    bool beforeFirstRow = true;
+                    foreach (UIElement child in sp.Children)
+                    {
+                        var b = child as Border;
+                        var g = child as Grid;
+                        if (g != null && g.Visibility == Visibility.Visible) beforeFirstRow = false;
+                        else if (b != null && beforeFirstRow) b.Visibility = Visibility.Collapsed;
+                    }
+                }
+                card.Visibility = anyVisible ? Visibility.Visible : Visibility.Collapsed;
+                if (i < engineSectionHeaders.Count) engineSectionHeaders[i].Visibility = anyVisible ? Visibility.Visible : Visibility.Collapsed;
+            }
+        }
+
+        StackPanel EngineSection(StackPanel body, string header)
+        {
+            var hdr = new TextBlock { Text = header.ToUpperInvariant(), FontSize = 11, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(2, 10, 0, 8) };
+            body.Children.Add(hdr);
+            var card = new Border { Background = B("Card"), CornerRadius = new CornerRadius(10), BorderBrush = B("Line"), BorderThickness = new Thickness(1), Padding = new Thickness(18, 6, 18, 6), Margin = new Thickness(0, 0, 0, 10) };
+            var sp = new StackPanel();
+            card.Child = sp;
+            body.Children.Add(card);
+            engineSectionHeaders.Add(hdr);
+            engineSectionCards.Add(card);
+            return sp;
+        }
+
+        ComboBox EngineChoice(StackPanel card, string key, string label, string help, params string[] options)
+        {
+            var cb = Choice(card, settings, key, label, help, options);
+            List<RowHandle> list;
+            if (boundRows.TryGetValue(BindKey(settings, key), out list) && list.Count > 0)
+            {
+                engineFilterRows.Add(list[list.Count - 1]);
+            }
+            return cb;
+        }
 
         FrameworkElement EngineRtPage()
         {
             StackPanel body;
             var page = Page("Engine & RT", "Full fine-grained engine graphics settings (lighting, ray tracing, shadows, water, materials, vehicles, hair, and LOD distances). Leave at Default for optimal auto-tuned values.", out body);
 
-            var tools = Section(body, "Quick actions");
+            var tools = Section(body, "Search & quick actions");
+            var searchBox = new TextBox { Text = "", ToolTip = "Type to filter settings (e.g. shadow, water, rt, lod, hair, tree)" };
+            searchBox.TextChanged += delegate { ApplyEngineFilter(searchBox.Text); };
+            Row(tools, "Filter settings", "Instantly narrow down Engine & RT dials by keyword (e.g. shadow, water, rt, lod, hair, grass).", searchBox);
             Row(tools, "Reset Engine & RT dials", "Resets every setting on this page back to Default without changing your preset, upscaler, or VRAM budget.",
                 Action("Reset all to Default", ResetEngineRtDefaults, false));
 
-            var lt = Section(body, "Lighting & atmosphere");
-            Choice(lt, settings, "lighting_quality", "Lighting quality", "Direct and indirect scene lighting precision.", QOpts);
-            Choice(lt, settings, "global_illumination_quality", "Global illumination quality", "Ray-traced / bounced diffuse global illumination quality.", QOpts);
-            Choice(lt, settings, "subsurface_scatter_quality", "Subsurface scattering", "Light scattering through skin, foliage and translucent surfaces.", QOpts);
-            Choice(lt, settings, "alpha_transmission", "Light through thin surfaces", "Light transmission through leaves, fabric and thin alpha surfaces.", QOpts);
-            Choice(lt, settings, "timecycle_quality", "Time-of-day quality", "Atmosphere, sky and time-of-day transition quality.", QOpts);
-            Choice(lt, settings, "volumetrics_quality", "Volumetrics quality", "Fog, clouds and light-shaft volumetric density.", QOpts);
-            Choice(lt, settings, "volumetrics_lighting_quality", "Volumetric lighting quality", "Shading precision of volumetric fog and god-rays.", QOpts);
-            Choice(lt, settings, "volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Unclamped ray-marching resolution for volumetric effects (heavy GPU cost).", SwOpts);
-            Choice(lt, settings, "lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Power-of-two resolution divider for lens flares (0 = sharpest).",
+            var lt = EngineSection(body, "Lighting & atmosphere");
+            EngineChoice(lt, "lighting_quality", "Lighting quality", "Direct and indirect scene lighting precision.", QOpts);
+            EngineChoice(lt, "global_illumination_quality", "Global illumination quality", "Ray-traced / bounced diffuse global illumination quality.", QOpts);
+            EngineChoice(lt, "subsurface_scatter_quality", "Subsurface scattering", "Light scattering through skin, foliage and translucent surfaces.", QOpts);
+            EngineChoice(lt, "alpha_transmission", "Light through thin surfaces", "Light transmission through leaves, fabric and thin alpha surfaces.", QOpts);
+            EngineChoice(lt, "timecycle_quality", "Time-of-day quality", "Atmosphere, sky and time-of-day transition quality.", QOpts);
+            EngineChoice(lt, "volumetrics_quality", "Volumetrics quality", "Fog, clouds and light-shaft volumetric density.", QOpts);
+            EngineChoice(lt, "volumetrics_lighting_quality", "Volumetric lighting quality", "Shading precision of volumetric fog and god-rays.", QOpts);
+            EngineChoice(lt, "volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Unclamped ray-marching resolution for volumetric effects (heavy GPU cost).", SwOpts);
+            EngineChoice(lt, "lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Power-of-two resolution divider for lens flares (0 = sharpest).",
                 "default|Default", "0|0 (Full)", "1|1 (1/2)", "2|2 (1/4)", "3|3 (1/8)", "4|4 (1/16)");
 
-            var sh = Section(body, "Shadows & ray tracing");
-            Choice(sh, settings, "directional_shadow_quality", "Sun shadow quality", "Resolution and cascade quality of directional sun shadows.", QOpts);
-            Choice(sh, settings, "local_shadow_quality", "Local shadow quality", "Shadow resolution for streetlamps, headlights and indoor lights.", QOpts);
-            Choice(sh, settings, "shadow_soft_shadows", "Soft shadows", "Soft penumbra filtering quality.", QOpts);
-            Choice(sh, settings, "directional_screen_space_shadow_quality", "Sun screen-space shadows", "Fine contact shadows traced in screen space for sunlight.",
+            var sh = EngineSection(body, "Shadows & ray tracing");
+            EngineChoice(sh, "directional_shadow_quality", "Sun shadow quality", "Resolution and cascade quality of directional sun shadows.", QOpts);
+            EngineChoice(sh, "local_shadow_quality", "Local shadow quality", "Shadow resolution for streetlamps, headlights and indoor lights.", QOpts);
+            EngineChoice(sh, "shadow_soft_shadows", "Soft shadows", "Soft penumbra filtering quality.", QOpts);
+            EngineChoice(sh, "directional_screen_space_shadow_quality", "Sun screen-space shadows", "Fine contact shadows traced in screen space for sunlight.",
                 "default|Default", "0|0 (Off)", "1|1 (Low)", "2|2 (Medium)", "3|3 (High)");
-            Choice(sh, settings, "world_height_shadow_quality", "Height-map shadow quality", "Distant terrain and skyline height-map shadows (Auto upgrades to 2).",
+            EngineChoice(sh, "world_height_shadow_quality", "Height-map shadow quality", "Distant terrain and skyline height-map shadows (Auto upgrades to 2).",
                 "default|Default (Auto)", "0|0 (Off)", "1|1 (Low)", "2|2 (High)", "3|3 (Ultra)");
-            Choice(sh, settings, "rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced directional sunlight shadows.", QOpts);
-            Choice(sh, settings, "rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows for local point and spot lights (higher VRAM/GPU cost).", QOpts);
-            Choice(sh, settings, "rt_lod_light_shadows", "Ray-traced distant lights", "Enable ray-traced shadows for distant LOD lights.", SwOpts);
-            Choice(sh, settings, "rt_dynamic_shadows", "Ray-traced moving shadows", "Enable ray-traced shadows from dynamic moving objects.", SwOpts);
-            Choice(sh, settings, "bvh_quality", "Ray-tracing BVH quality", "Detail level of ray-tracing acceleration structures.", QOpts);
-            Choice(sh, settings, "shadow_alpha_shadow_quality", "See-through shadow quality", "Shadow precision for alpha-tested foliage and fences.", QOpts);
-            Choice(sh, settings, "shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Color-tinted shadows through translucent materials.", SwOpts);
-            Choice(sh, settings, "shadow_grass_shadows", "Grass shadows", "Shadow casting and receiving on grass.", QOpts);
-            Choice(sh, settings, "shadow_long_shadows", "Long shadows", "Extended shadow casting at sunrise and sunset.", SwOpts);
-            Choice(sh, settings, "shadow_particle_shadows", "Particle shadows", "Shadows cast by smoke and particle clouds.", SwOpts);
+            EngineChoice(sh, "rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced directional sunlight shadows.", QOpts);
+            EngineChoice(sh, "rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows for local point and spot lights (higher VRAM/GPU cost).", QOpts);
+            EngineChoice(sh, "rt_lod_light_shadows", "Ray-traced distant lights", "Enable ray-traced shadows for distant LOD lights.", SwOpts);
+            EngineChoice(sh, "rt_dynamic_shadows", "Ray-traced moving shadows", "Enable ray-traced shadows from dynamic moving objects.", SwOpts);
+            EngineChoice(sh, "bvh_quality", "Ray-tracing BVH quality", "Detail level of ray-tracing acceleration structures.", QOpts);
+            EngineChoice(sh, "shadow_alpha_shadow_quality", "See-through shadow quality", "Shadow precision for alpha-tested foliage and fences.", QOpts);
+            EngineChoice(sh, "shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Color-tinted shadows through translucent materials.", SwOpts);
+            EngineChoice(sh, "shadow_grass_shadows", "Grass shadows", "Shadow casting and receiving on grass.", QOpts);
+            EngineChoice(sh, "shadow_long_shadows", "Long shadows", "Extended shadow casting at sunrise and sunset.", SwOpts);
+            EngineChoice(sh, "shadow_particle_shadows", "Particle shadows", "Shadows cast by smoke and particle clouds.", SwOpts);
 
-            var rw = Section(body, "Reflections & water");
-            Choice(rw, settings, "reflection_quality", "Reflection quality", "Overall quality of world and surface reflections.", QOpts);
-            Choice(rw, settings, "mirror_quality", "Mirror quality", "Resolution and detail inside planar mirrors.", QOpts);
-            Choice(rw, settings, "ssro_sample_count", "Screen-space samples", "Sample count for screen-space reflection and occlusion.",
+            var rw = EngineSection(body, "Reflections & water");
+            EngineChoice(rw, "reflection_quality", "Reflection quality", "Overall quality of world and surface reflections.", QOpts);
+            EngineChoice(rw, "mirror_quality", "Mirror quality", "Resolution and detail inside planar mirrors.", QOpts);
+            EngineChoice(rw, "ssro_sample_count", "Screen-space samples", "Sample count for screen-space reflection and occlusion.",
                 "default|Default", "1|1", "2|2", "4|4", "8|8");
-            Choice(rw, settings, "water_quality", "Water quality", "Overall ocean, canal and pool rendering quality.", QOpts);
-            Choice(rw, settings, "water_lighting_quality", "Water lighting quality", "Shading and caustics precision on water surfaces.", QOpts);
-            Choice(rw, settings, "water_simulation_quality", "Water simulation quality", "Fluid physics and wake simulation resolution.", QOpts);
-            Choice(rw, settings, "water_surface_wave_sim_quality", "Water wave simulation", "Surface wave crest and foam simulation detail.", QOpts);
-            Choice(rw, settings, "water_tessellation_quality", "Water tessellation", "Geometric mesh subdivision of ocean waves.", QOpts);
-            Choice(rw, settings, "water_reflection_ssr", "Water screen-space reflection", "Enable screen-space reflections across water.", SwOpts);
-            Choice(rw, settings, "water_reflection_res_x", "Water reflection width", "Horizontal resolution of planar water reflection maps.",
+            EngineChoice(rw, "water_quality", "Water quality", "Overall ocean, canal and pool rendering quality.", QOpts);
+            EngineChoice(rw, "water_lighting_quality", "Water lighting quality", "Shading and caustics precision on water surfaces.", QOpts);
+            EngineChoice(rw, "water_simulation_quality", "Water simulation quality", "Fluid physics and wake simulation resolution.", QOpts);
+            EngineChoice(rw, "water_surface_wave_sim_quality", "Water wave simulation", "Surface wave crest and foam simulation detail.", QOpts);
+            EngineChoice(rw, "water_tessellation_quality", "Water tessellation", "Geometric mesh subdivision of ocean waves.", QOpts);
+            EngineChoice(rw, "water_reflection_ssr", "Water screen-space reflection", "Enable screen-space reflections across water.", SwOpts);
+            EngineChoice(rw, "water_reflection_res_x", "Water reflection width", "Horizontal resolution of planar water reflection maps.",
                 "default|Default", "256|256", "512|512", "1024|1024", "2048|2048");
-            Choice(rw, settings, "water_reflection_res_y", "Water reflection height", "Vertical resolution of planar water reflection maps.",
+            EngineChoice(rw, "water_reflection_res_y", "Water reflection height", "Vertical resolution of planar water reflection maps.",
                 "default|Default", "128|128", "256|256", "512|512", "1024|1024");
 
-            var wm = Section(body, "World, characters, vehicles & materials");
-            Choice(wm, settings, "texture_quality", "Texture quality", "Base engine texture quality tier.", QOpts);
-            Choice(wm, settings, "manual_mip_bias", "Texture level bias", "Manual mipmap bias (negative = sharper, positive = softer).",
+            var wm = EngineSection(body, "World, characters, vehicles & materials");
+            EngineChoice(wm, "texture_quality", "Texture quality", "Base engine texture quality tier.", QOpts);
+            EngineChoice(wm, "manual_mip_bias", "Texture level bias", "Manual mipmap bias (negative = sharper, positive = softer).",
                 "default|Default", "-2|-2.0", "-1|-1.0", "-0.5|-0.5", "0|0.0", "0.5|0.5", "1|1.0");
-            Choice(wm, settings, "max_tex_upgrades_per_frame", "Texture upgrades per frame", "Maximum streamed texture mip upgrades allowed per frame (Auto: 10 on 8 GB, 20-40 on 12+ GB).",
+            EngineChoice(wm, "max_tex_upgrades_per_frame", "Texture upgrades per frame", "Maximum streamed texture mip upgrades allowed per frame (Auto: 24 on 8 GB, 40 on 12+ GB).",
                 "default|Default (Auto)", "1|1", "2|2", "5|5", "10|10", "20|20", "40|40");
-            Choice(wm, settings, "decoration_resolution_shift", "Decoration texture shift", "Power-of-two downshift for minor decoration textures (0 = full).",
+            EngineChoice(wm, "decoration_resolution_shift", "Decoration texture shift", "Power-of-two downshift for minor decoration textures (0 = full).",
                 "default|Default", "0|0 (Full)", "1|1 (1/2)", "2|2 (1/4)", "3|3 (1/8)");
-            Choice(wm, settings, "vehicle_max_texture_quality", "Vehicle texture limit", "Maximum texture quality for vehicles.", QOpts);
-            Choice(wm, settings, "vehicle_lod_bias", "Vehicle detail bias", "Geometry LOD bias for vehicles.",
+            EngineChoice(wm, "vehicle_max_texture_quality", "Vehicle texture limit", "Maximum texture quality for vehicles.", QOpts);
+            EngineChoice(wm, "vehicle_lod_bias", "Vehicle detail bias", "Geometry LOD bias for vehicles.",
                 "default|Default", "-1|-1.0", "-0.5|-0.5", "0|0.0", "0.5|0.5", "1|1.0");
-            Choice(wm, settings, "vehicle_hd_count", "High-detail vehicles", "Maximum vehicles simultaneously rendered with full HD geometry.",
+            EngineChoice(wm, "vehicle_hd_count", "High-detail vehicles", "Maximum vehicles simultaneously rendered with full HD geometry.",
                 "default|Default", "0|0", "1|1", "2|2", "3|3", "4|4", "6|6", "8|8");
-            Choice(wm, settings, "weapon_max_texture_quality", "Weapon texture limit", "Maximum texture quality for weapons.", QOpts);
-            Choice(wm, settings, "damage_models_enabled", "Damage models", "Deformation and damage meshes on vehicles and props.", SwOpts);
-            Choice(wm, settings, "hair_simulation_quality", "Hair simulation quality", "Strand physics and shading detail for character hair.", QOpts);
-            Choice(wm, settings, "hair_gpu_memory_budget", "Hair memory budget", "GPU memory pool budget reserved for hair strands.", QOpts);
-            Choice(wm, settings, "fur_display_quality", "Fur display quality", "Rendering detail for fur and fuzzy fabrics.", QOpts);
-            Choice(wm, settings, "tree_quality", "Tree quality", "Foliage branch and canopy detail (Auto adapts to VRAM).", QOpts);
-            Choice(wm, settings, "tree_tessellation_enabled", "Tree tessellation", "Geometric tessellation on tree trunks and bark.", SwOpts);
-            Choice(wm, settings, "tessellation", "Tessellation", "Terrain and surface displacement tessellation level.", QOpts);
-            Choice(wm, settings, "pom_quality", "Parallax occlusion quality", "Depth-parallax surface relief quality.", QOpts);
-            Choice(wm, settings, "deepsurface_quality", "Deep surface quality", "Deformable sand, mud and deep surface detail.", QOpts);
-            Choice(wm, settings, "particle_quality", "Particle quality", "Resolution and count of smoke, sparks, splashes and debris.", QOpts);
-            Choice(wm, settings, "decal_quality", "Decal quality", "Road markings, scuffs, tire tracks and surface decals.", QOpts);
+            EngineChoice(wm, "weapon_max_texture_quality", "Weapon texture limit", "Maximum texture quality for weapons.", QOpts);
+            EngineChoice(wm, "damage_models_enabled", "Damage models", "Deformation and damage meshes on vehicles and props.", SwOpts);
+            EngineChoice(wm, "hair_simulation_quality", "Hair simulation quality", "Strand physics and shading detail for character hair.", QOpts);
+            EngineChoice(wm, "hair_gpu_memory_budget", "Hair memory budget", "GPU memory pool budget reserved for hair strands.", QOpts);
+            EngineChoice(wm, "fur_display_quality", "Fur display quality", "Rendering detail for fur and fuzzy fabrics.", QOpts);
+            EngineChoice(wm, "tree_quality", "Tree quality", "Foliage branch and canopy detail (Auto adapts to VRAM).", QOpts);
+            EngineChoice(wm, "tree_tessellation_enabled", "Tree tessellation", "Geometric tessellation on tree trunks and bark.", SwOpts);
+            EngineChoice(wm, "tessellation", "Tessellation", "Terrain and surface displacement tessellation level.", QOpts);
+            EngineChoice(wm, "pom_quality", "Parallax occlusion quality", "Depth-parallax surface relief quality.", QOpts);
+            EngineChoice(wm, "deepsurface_quality", "Deep surface quality", "Deformable sand, mud and deep surface detail.", QOpts);
+            EngineChoice(wm, "particle_quality", "Particle quality", "Resolution and count of smoke, sparks, splashes and debris.", QOpts);
+            EngineChoice(wm, "decal_quality", "Decal quality", "Road markings, scuffs, tire tracks and surface decals.", QOpts);
 
-            var ld = Section(body, "LOD & texture distance scales");
+            var ld = EngineSection(body, "LOD & texture distance scales");
             string[] scaleStd = { "default|Default", "0.25|0.25", "0.5|0.5", "0.75|0.75", "1|1.0", "1.5|1.5", "2|2.0", "4|4.0" };
-            Choice(ld, settings, "lod_scale", "Object detail distance", "Overrides Draw distance object LOD scale directly.", scaleStd);
-            Choice(ld, settings, "grass_lod", "Grass detail distance", "Overrides Draw distance grass LOD scale directly.", scaleStd);
-            Choice(ld, settings, "small_cull_threshold", "Small object cull size", "Screen-size threshold under which tiny objects are culled.",
+            EngineChoice(ld, "lod_scale", "Object detail distance", "Overrides Draw distance object LOD scale directly.", scaleStd);
+            EngineChoice(ld, "grass_lod", "Grass detail distance", "Overrides Draw distance grass LOD scale directly.", scaleStd);
+            EngineChoice(ld, "small_cull_threshold", "Small object cull size", "Screen-size threshold under which tiny objects are culled.",
                 "default|Default", "0|0", "0.5|0.5", "1|1.0", "2|2.0", "4|4.0");
-            Choice(ld, settings, "tex_lod_scale_global", "Texture distance (global)", "Global texture detail distance multiplier.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_mat_high", "Texture distance (high mat.)", "Distance scale for high-detail materials.",
+            EngineChoice(ld, "tex_lod_scale_global", "Texture distance (global)", "Global texture detail distance multiplier.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_mat_high", "Texture distance (high mat.)", "Distance scale for high-detail materials.",
                 "default|Default", "0.0625|0.0625", "0.125|0.125", "0.1875|0.1875", "0.25|0.25", "0.375|0.375", "0.5|0.5", "1|1.0");
-            Choice(ld, settings, "tex_lod_scale_mat_med", "Texture distance (medium mat.)", "Distance scale for medium-detail materials.",
+            EngineChoice(ld, "tex_lod_scale_mat_med", "Texture distance (medium mat.)", "Distance scale for medium-detail materials.",
                 "default|Default", "0.125|0.125", "0.25|0.25", "0.375|0.375", "0.5|0.5", "0.75|0.75", "1|1.0", "2|2.0");
-            Choice(ld, settings, "tex_lod_scale_mat_low", "Texture distance (low mat.)", "Distance scale for low-detail materials.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_buildings", "Texture distance (buildings)", "Distance scale for building facades.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_objects", "Texture distance (objects)", "Distance scale for world props and objects.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_hd", "Texture distance (HD models)", "Distance scale for high-detail models.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_orphan_hd", "Texture distance (lone HD)", "Distance scale for standalone HD models.", scaleStd);
-            Choice(ld, settings, "tex_lod_scale_lod", "Texture distance (distant LOD)", "Distance scale for distant LOD models.",
+            EngineChoice(ld, "tex_lod_scale_mat_low", "Texture distance (low mat.)", "Distance scale for low-detail materials.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_buildings", "Texture distance (buildings)", "Distance scale for building facades.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_objects", "Texture distance (objects)", "Distance scale for world props and objects.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_hd", "Texture distance (HD models)", "Distance scale for high-detail models.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_orphan_hd", "Texture distance (lone HD)", "Distance scale for standalone HD models.", scaleStd);
+            EngineChoice(ld, "tex_lod_scale_lod", "Texture distance (distant LOD)", "Distance scale for distant LOD models.",
                 "default|Default", "0.5|0.5", "1|1.0", "1.5|1.5", "2|2.0", "3|3.0", "4|4.0", "8|8.0");
-            Choice(ld, settings, "tex_lod_scale_slod1", "Texture distance (far SLOD 1)", "Distance scale for far models, level 1.",
+            EngineChoice(ld, "tex_lod_scale_slod1", "Texture distance (far SLOD 1)", "Distance scale for far models, level 1.",
                 "default|Default", "1|1.0", "2|2.0", "3|3.0", "4|4.0", "6|6.0", "8|8.0", "16|16.0");
-            Choice(ld, settings, "tex_lod_scale_slod2", "Texture distance (far SLOD 2)", "Distance scale for far models, level 2.",
+            EngineChoice(ld, "tex_lod_scale_slod2", "Texture distance (far SLOD 2)", "Distance scale for far models, level 2.",
                 "default|Default", "2|2.0", "4|4.0", "6|6.0", "8|8.0", "12|12.0", "16|16.0", "32|32.0");
-            Choice(ld, settings, "tex_lod_scale_slod3", "Texture distance (far SLOD 3)", "Distance scale for far models, level 3.",
+            EngineChoice(ld, "tex_lod_scale_slod3", "Texture distance (far SLOD 3)", "Distance scale for far models, level 3.",
                 "default|Default", "4|4.0", "8|8.0", "12|12.0", "16|16.0", "24|24.0", "32|32.0", "64|64.0");
-            Choice(ld, settings, "tex_lod_scale_slod4", "Texture distance (far SLOD 4)", "Distance scale for far models, level 4.",
+            EngineChoice(ld, "tex_lod_scale_slod4", "Texture distance (far SLOD 4)", "Distance scale for far models, level 4.",
                 "default|Default", "8|8.0", "16|16.0", "24|24.0", "32|32.0", "48|48.0", "64|64.0", "128|128.0");
 
-            var eng = Section(body, "Engine internals");
-            Choice(eng, settings, "graphics_quality_preset", "Title preset number", "Internal engine quality preset value.",
+            var eng = EngineSection(body, "Engine internals");
+            EngineChoice(eng, "graphics_quality_preset", "Title preset number", "Internal engine quality preset value.",
                 "default|Default", "0|0", "1|1", "2|2", "3|3");
-            Choice(eng, settings, "sharpen_intensity", "Engine sharpening (adv.)", "Secondary internal sharpening parameter.",
+            EngineChoice(eng, "sharpen_intensity", "Engine sharpening (adv.)", "Secondary internal sharpening parameter.",
                 "default|Default", "0|0", "0.25|0.25", "0.5|0.5", "0.75|0.75", "1|1.0", "1.25|1.25", "1.5|1.5", "2|2.0");
-            Choice(eng, settings, "async_compute_enabled", "Asynchronous compute", "Allows the engine to schedule work on its async compute queue.", SwOpts);
-            Choice(eng, settings, "transfer_queues_enabled", "Transfer queues", "Allows the engine to use dedicated DMA transfer queues.", SwOpts);
-            Choice(eng, settings, "map_msaa", "Map multisampling", "Multisampling anti-aliasing on the pause map.", SwOpts);
+            EngineChoice(eng, "async_compute_enabled", "Asynchronous compute", "Allows the engine to schedule work on its async compute queue.", SwOpts);
+            EngineChoice(eng, "transfer_queues_enabled", "Transfer queues", "Allows the engine to use dedicated DMA transfer queues.", SwOpts);
+            EngineChoice(eng, "map_msaa", "Map multisampling", "Multisampling anti-aliasing on the pause map.", SwOpts);
             return page;
         }
 
@@ -763,6 +1709,7 @@ namespace Dagger.Launcher
                 updatingUi = false;
                 applyingPreset = false;
             }
+            SyncDependencies();
             Status("Engine & RT settings reset to Default - press Save or Play.");
         }
 
@@ -815,9 +1762,10 @@ namespace Dagger.Launcher
             string resText = rec.Resolution == "native"
                 ? string.Format(CultureInfo.InvariantCulture, "Native {0}x{1}", hwInfo.ScreenW, hwInfo.ScreenH)
                 : rec.Resolution;
+            string profText = rec.ConsoleProfile == "series-s" ? "Series S" : "Series X";
             recSummaryText.Text = string.Format(CultureInfo.InvariantCulture,
-                "Recommended: {0} ({1})  ·  {2}  ·  FG: {3}  ·  Cap: {4} FPS  ·  Budget: {5} MB ({6})  ·  Anti-Noise: SVGF v3.1 + Wheel + Temporal Shadow + Contact Motion",
-                rec.TierName, resText, upText, fgText, rec.FrameRate, rec.CardBudgetMb,
+                "Recommended: {0} · {1} ({2})  ·  {3}  ·  FG: {4}  ·  Cap: {5} FPS  ·  Budget: {6} MB ({7})  ·  SVGF v3.4 + Anti-Noise",
+                rec.TierName, profText, resText, upText, fgText, rec.FrameRate, rec.CardBudgetMb,
                 rec.CompactVram == "1" ? "Compact" : rec.CompactVram == "0" ? "Standard" : "Auto");
         }
 
@@ -849,6 +1797,7 @@ namespace Dagger.Launcher
             {
                 // Apply base tier first, then layer exact per-hardware precision overrides.
                 ApplyPresetCore(rec.Tier + 1, false);
+                launcher.Set("console_profile", rec.ConsoleProfile);
                 launcher.Set("resolution", rec.Resolution);
                 launcher.Set("card_budget_mb", rec.CardBudgetMb.ToString(CultureInfo.InvariantCulture));
                 launcher.Set("compact_vram", rec.CompactVram);
@@ -891,6 +1840,26 @@ namespace Dagger.Launcher
                 settings.Set("max_tex_upgrades_per_frame", rec.MaxTexUpgrades);
                 settings.Set("world_height_shadow_quality", rec.WorldHeightShadowQuality);
 
+                // Series X 8 GB high-FPS tuning: preserves 100% native BVH, tessellation,
+                // volumetrics, GI, water, hair, and crisp distant LODs while trimming high-cost
+                // fixed-overhead passes (`ssro`, `pom`, `tree_tessellation`, `grass/tinted shadows`).
+                if (rec.ConsoleProfile == "series-x" && hwInfo.VramMb < 10000)
+                {
+                    settings.Set("manual_mip_bias", "-0.5");
+                    settings.Set("ssro_sample_count", "2");
+                    settings.Set("pom_quality", "medium");
+                    settings.Set("shadow_grass_shadows", "medium");
+                    settings.Set("shadow_alpha_tinted_shadows", "off");
+                    settings.Set("tree_tessellation_enabled", "off");
+                }
+
+                // Calibrate console TV 2.4 gamma (15) to PC sRGB 2.2 (11) and disable corner
+                // vignette so night shadows and light-to-dark transitions never crush to pitch black.
+                settings.Set("gamma", "11");
+                settings.Set("vignette", "off");
+                settings.Set("dark_edges", "default");
+
+                if (rec.FrameGeneration != "off") launcher.Set("ls_enabled", "0");
                 ApplyAntiNoiseDefaults(rec.FrameGeneration != "off");
 
                 if (presetBox != null) presetBox.SelectedIndex = rec.Tier + 1;
@@ -902,9 +1871,10 @@ namespace Dagger.Launcher
                 updatingUi = false;
                 applyingPreset = false;
             }
+            SyncDependencies();
             if (autoSave) SaveAll();
             Status(string.Format(CultureInfo.InvariantCulture,
-                "{0}: {1} ({2} {3}, FG {4}{5}, budget {6} MB, SVGF v3.1 + Anti-Noise ON){7}",
+                "{0}: {1} ({2} {3}, FG {4}{5}, budget {6} MB, SVGF v3.4 + Anti-Noise ON){7}",
                 autoSave ? "Auto-configured for this PC" : "Recommended applied",
                 rec.TierName,
                 rec.Upscaler == "default" ? "TAAU" : rec.Upscaler.ToUpperInvariant(),
@@ -953,20 +1923,25 @@ namespace Dagger.Launcher
                         "ped_prop_max_texture_quality=" + (hwInfo.VramMb > 0 && hwInfo.VramMb < 7500 ? "medium" : "high"),
                         "timecycle_quality=default", "decal_quality=default"
                     },
-                    // 2: Medium (sharp 8 GB / Ultrawide sweet spot)
+                    // 2: Medium (sharp 8 GB / Ultrawide sweet spot - high FPS & zero VRAM spillover)
                     new[] {
                         "upscaler=" + bestUp, "upscaler_mode=balanced", "scaling_mode=default",
                         "texture_detail=full", "reflex=off", "vrs_enabled=off", "taa=default", "ray_reconstruction=off",
                         "draw_scale=100%", "upscaler_sharpening=0.2", "upscaler_sharpener=rcas",
                         "ssro_sample_count=default", "reflection_quality=default", "mirror_quality=default",
-                        "lighting_quality=high", "global_illumination_quality=default",
+                        "lighting_quality=" + (hwInfo.VramMb >= 10000 ? "high" : "default"), "global_illumination_quality=default",
                         "directional_shadow_quality=default", "local_shadow_quality=default", "shadow_soft_shadows=default",
                         "rt_directional_shadows=default", "rt_local_shadows=default",
-                        "subsurface_scatter_quality=high", "alpha_transmission=high",
+                        "subsurface_scatter_quality=medium", "alpha_transmission=medium",
+                        "tessellation=default", "volumetrics_quality=default", "deepsurface_quality=default",
+                        "water_quality=default", "water_lighting_quality=default", "water_simulation_quality=default",
+                        "water_surface_wave_sim_quality=default", "water_tessellation_quality=default",
+                        "water_reflection_res_x=default", "water_reflection_res_y=default", "water_reflection_ssr=on",
                         "tree_quality=default", "imposter_quality=default", "texture_streaming_quality=default",
                         "max_tex_upgrades_per_frame=default", "world_height_shadow_quality=default",
                         "hair_simulation_quality=default", "fur_display_quality=default",
-                        "ped_max_texture_quality=high", "ped_prop_max_texture_quality=high",
+                        "ped_max_texture_quality=" + (hwInfo.VramMb >= 10000 ? "high" : "default"),
+                        "ped_prop_max_texture_quality=" + (hwInfo.VramMb >= 10000 ? "high" : "default"),
                         "timecycle_quality=default", "decal_quality=default"
                     },
                     // 3: High (rich lighting, GI, shadows & foliage for 10-16 GB or 1080p midrange)
@@ -1010,9 +1985,8 @@ namespace Dagger.Launcher
                 if (refreshUi)
                 {
                     ApplyAntiNoiseDefaults(settings.Get("frame_generation", "off") != "off" && settings.Get("frame_generation", "default") != "default");
-                    if (bestUp == "dlss") launcher.Set("dlss_preset", "K");
+                    if (bestUp == "dlss") launcher.Set("dlss_preset", hwInfo.IsRtx4050 ? "K" : "E");
                     foreach (var r in refreshers) r();
-                    Status("Preset applied with anti-noise defaults - press Save or Play.");
                 }
             }
             finally
@@ -1020,12 +1994,17 @@ namespace Dagger.Launcher
                 updatingUi = prevUpdating;
                 applyingPreset = prevApplying;
             }
+            if (refreshUi)
+            {
+                SyncDependencies();
+                Status("Preset applied with anti-noise defaults - press Save or Play.");
+            }
         }
 
         FrameworkElement DisplayPage()
         {
             StackPanel body;
-            var page = Page("Display", "Output size, window mode and frame pacing.", out body);
+            var page = Page("Display", "Output resolution, window mode, frame pacing, brightness, and vibrance.", out body);
             var c = Section(body, "Output");
             var res = new ComboBox();
             res.Items.Add(new ComboBoxItem { Content = "Monitor native (fills the screen, ultrawide)", Tag = "native" });
@@ -1049,35 +2028,27 @@ namespace Dagger.Launcher
                 if (updatingUi) return;
                 var it = res.SelectedItem as ComboBoxItem;
                 if (it != null) launcher.Set("resolution", (string)it.Tag);
+                UpdatePlaySummaryCards();
             };
             Row(c, "Resolution", "Monitor native fills any screen (21:9, 32:9) with the HUD fitted to it; a fixed size shows black bars on non-16:9 monitors.", res);
-            Choice(c, settings, "display_mode", "Window mode", null, "default|Default", "borderless|Borderless fullscreen", "windowed|Windowed");
+            Choice(c, settings, "display_mode", "Window mode", "Borderless fullscreen is required when Lossless Scaling is enabled.", "default|Default", "borderless|Borderless fullscreen", "windowed|Windowed");
             Choice(c, settings, "hdr", "HDR", "Applies at next start.", "default|Default", "off|Off", "on|On");
-            var p = Section(body, "Pacing");
+
+            var p = Section(body, "Frame pacing & latency");
             Choice(p, settings, "frame_rate", "Frame rate cap", "The game is built around 30 (30 raw + 2x FG = smooth 60 FPS).", "default|Game default (30)", "20|20", "30|30", "40|40", "60|60");
             Choice(p, settings, "desired_fps", "Desired frame rate", "Companion frame rate target stored alongside the cap.", "default|Default", "30|30", "40|40", "60|60");
             Choice(p, settings, "sync_interval", "Present interval", "Display refreshes per frame when cap is 0.", "default|Default", "1|1", "2|2", "3|3", "4|4");
-            Choice(p, settings, "reflex", "Low latency", "Off is faster here: in the city its wait cost ~2 FPS.", "default|Default", "off|Off", "on|On", "boost|Boost");
-            var b = Section(body, "Picture & Vibrance");
-            Choice(b, settings, "gamma", "Brightness (gamma)", "Game gamma curve (default 15 = 2.4).",
-                "default|Default (15)", "0|0", "2|2", "5|5", "8|8", "10|10", "12|12", "15|15", "18|18", "20|20", "22|22", "25|25", "28|28", "30|30");
-            Choice(b, launcher, "rtx_dynamic_vibrance", "RTX Dynamic Vibrance (NVIDIA)", "Enables NVIDIA's AI RTX Dynamic Vibrance in the driver profile for dagger.exe (default On on RTX GPUs with NVIDIA App).",
+            Choice(p, settings, "reflex", "NVIDIA Reflex low latency", "Off is faster here: in the city its wait costs ~2 FPS.", "default|Default", "off|Off", "on|On", "boost|Boost");
+
+            var b = Section(body, "Color, brightness & vibrance");
+            Choice(b, settings, "gamma", "Brightness (gamma)", "Game gamma curve (11 = PC sRGB 2.2 recommended; default 15 = console TV 2.4).",
+                "default|Default (15 = TV 2.4)", "0|0", "2|2", "5|5", "8|8", "10|10", "11|11 (PC sRGB 2.2)", "12|12", "15|15", "18|18", "20|20", "22|22", "25|25", "28|28", "30|30");
+            Choice(b, launcher, "rtx_dynamic_vibrance", "RTX Dynamic Vibrance (NVIDIA)", "Enables NVIDIA's AI RTX Dynamic Vibrance in the driver profile for dagger.exe. Automatically bypassed when Lossless Scaling is enabled.",
                 "default|On (NVIDIA Default)", "1|On", "0|Off");
             SliderRow(b, launcher, "rtx_vibrance_intensity", "RTX Vibrance intensity (%)", "Intensity level for NVIDIA RTX Dynamic Vibrance (0-100%, default 50%).", 0, 100, 5, 50, "0");
             SliderRow(b, launcher, "rtx_vibrance_saturation", "RTX Saturation boost (%)", "Saturation boost for NVIDIA RTX Dynamic Vibrance (0-100%, default 50%).", 0, 100, 5, 50, "0");
-            Choice(b, launcher, "vibrance", "In-Game Vibrance (0 FPS)", "Built-in shader vibrance inside the upscaler pass (zero FPS cost). Choose Dynamic for RTX-style adaptive clarity & skin protection without NVIDIA App.",
+            Choice(b, launcher, "vibrance", "In-Game Vibrance (0 FPS)", "Built-in shader vibrance inside the upscaler pass (zero FPS cost). Works cleanly on all GPUs and with Lossless Scaling.",
                 "default|Balanced (Default)", "0|Off", "0.15|Subtle", "dynamic:0.45|Dynamic (RTX-Style)", "dynamic:0.70|Dynamic Vivid (RTX-Style)", "0.5|Classic Vivid");
-            Choice(b, launcher, "shader_set", "Shader set", "Stable: the most exact shaders (best picture, default). Fast: hand-tuned ones (a few FPS more, less exact foliage, skin and lighting). Changing it compiles pipelines once in the background.", "default|Stable (default)", "fast|Fast");
-            Choice(b, launcher, "svgf_engine", "Denoiser engine", "Dedicated G-Buffer SVGF denoiser separates surface textures from noisy RT lighting and shadows (recommended, ~0.7 ms). Ultra Clean maximizes smoothing. NVIDIA Ray Reconstruction uses the AI neural denoiser (heavier GPU load).",
-                "default|Dagger SVGF Engine (Recommended)", "strong|Dagger SVGF Ultra Clean", "rr|NVIDIA DLSS Ray Reconstruction (AI)", "0|Off (Basic filter only)");
-            Choice(b, launcher, "wheel_stabilize", "Wheel motion stabilizer", "Stabilizes spinning vehicle tire/rim motion vectors to rigid body velocity before SVGF, DLSS, and FSR 3.1 FG to eliminate wheel blur, tearing, and noise in motion.",
-                "default|On (Recommended)", "0|Off");
-            Choice(b, launcher, "shadow_denoise", "Shadow noise filter", "Temporal reduces flicker in sun shadows. Try Spatial if moving shadows leave trails. Classic uses the previous filter.",
-                "default|Temporal (default)", "spatial|Spatial", "classic|Classic", "0|Off");
-            Choice(b, launcher, "shadow_glints", "Isolated highlights", "Reduces isolated bright specks before upscaling in Temporal and Spatial modes. Keep original preserves tiny reflections.",
-                "default|Reduce (default)", "0|Keep original");
-            Choice(b, launcher, "contact_light", "Contact lighting", "For DLSS Super Resolution in HDR. Reduces grain and color speckle in dark shadows and floor reflections. Motion also corrects moving edges after upscaling. Spatial only skips that step.",
-                "default|Motion (default)", "spatial|Spatial only", "0|Off");
             return page;
         }
 
@@ -1162,13 +2133,78 @@ namespace Dagger.Launcher
                 "default|Automatic", "1|Compact", "0|Standard");
             Choice(m, launcher, "direct_heap", "Direct VRAM heap (ReBAR)", "Writes the graphics heap directly into CPU-mapped VRAM on Resizable BAR GPUs for higher FPS and fewer copy-queue stalls. Automatically falls back to the copy queue when unsupported.",
                 "default|Automatic (On with ReBAR)", "0|Off (Copy queue)");
-            var s = Section(body, "Shader cache");
-            var row = new WrapPanel { Margin = new Thickness(0, 10, 0, 10) };
-            row.Children.Add(Action("Prepare shaders now", PrepareShaders, true));
+            Choice(m, launcher, "copy_slab_reuse", "4 MiB copy-slab reuse", "Reuses GPU-retired 4 MiB copy slabs with copy-queue zero-fill (~95% packing). Saves ~300-450 MB VRAM on 8 GB GPUs with zero quality loss.",
+                "default|On (Recommended)", "0|Off (Legacy)");
+            Choice(m, launcher, "rt_compact_prebuilt", "Wait-free RT BLAS compaction", "Automatically compacts prebuilt & static ray-tracing acceleration structures on NVIDIA RTX GPUs without CPU waits. Saves ~150-200 MB RT VRAM.",
+                "default|Automatic (On on NVIDIA)", "0|Off");
+            Choice(m, launcher, "dstorage_zlib_cap_mb", "Streaming ZLIB disk cache (Optional)", "Optionally caches decompressed plain-ZLIB chunks on SSD (keeps 4 GiB free-space floor). Off by default so fast SIMD inflate never adds SSD write load during loading or garage entry.",
+                "default|Off (Recommended)", "4096|4 GiB", "8192|8 GiB", "16384|16 GiB");
+            var s = Section(body, "Shader cache & offline preparation");
+            Choice(s, launcher, "shader_prep_mode", "Preparation mode",
+                "Balanced translates shaders and pre-compiles D3D12 pipelines using half your CPU threads so the PC stays responsive. Full uses maximum worker speed. Fast translates shaders only.",
+                "default|Balanced (Recommended - Shaders + Pipelines)",
+                "full|Full (All Shaders + Pipelines, Max Speed)",
+                "fast|Fast (Translate Shaders Only)");
+            shaderCacheStats = new TextBlock
+            {
+                Text = "Scanning local shader cache...",
+                Foreground = B("Dim"),
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 8, 0, 8)
+            };
+            s.Children.Add(shaderCacheStats);
+            var progBox = new Border
+            {
+                Background = B("Bg"),
+                BorderBrush = B("Line"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(14, 12, 14, 12),
+                Margin = new Thickness(0, 2, 0, 10)
+            };
+            var progStack = new StackPanel();
+            shaderPrepTitle = new TextBlock
+            {
+                Text = "Ready to pre-compile shaders & pipelines offline.",
+                Foreground = B("Ink"),
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+                TextWrapping = TextWrapping.Wrap
+            };
+            shaderPrepBar = new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Height = 10,
+                Margin = new Thickness(0, 8, 0, 6),
+                Foreground = B("Accent"),
+                Background = B("Field"),
+                BorderThickness = new Thickness(0)
+            };
+            shaderPrepDetail = new TextBlock
+            {
+                Text = "Unchanged shaders already in cache are skipped automatically. Run once after an update for zero compile stutters.",
+                Foreground = B("Dim"),
+                FontSize = 11.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            progStack.Children.Add(shaderPrepTitle);
+            progStack.Children.Add(shaderPrepBar);
+            progStack.Children.Add(shaderPrepDetail);
+            progBox.Child = progStack;
+            s.Children.Add(progBox);
+            var row = new WrapPanel { Margin = new Thickness(0, 4, 0, 10) };
+            shaderPrepStartBtn = Action("Prepare shaders now", PrepareShaders, true);
+            shaderPrepCancelBtn = Action("Cancel", CancelPrepareShaders, false);
+            shaderPrepCancelBtn.IsEnabled = false;
+            row.Children.Add(shaderPrepStartBtn);
+            row.Children.Add(shaderPrepCancelBtn);
             row.Children.Add(Action("Setup NVIDIA profile (Admin)", delegate { EnsureNvidiaProfile(true); }, false));
             row.Children.Add(Action("Open cache folder", delegate { OpenFolder(Paths.Cache); }, false));
-            s.Children.Add(new TextBlock { Text = "Building every shader and pipeline ahead of time makes loading short. Run it once after an update; it takes about 20 minutes.", Foreground = B("Dim"), FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 0) });
             s.Children.Add(row);
+            RefreshShaderCacheStats();
             var lg = Section(body, "Log");
             Choice(lg, launcher, "debug_mode", "Debug mode", "Standard logs performance. Full keeps a report per run with errors, memory and GPU diagnostics. Press F7 for three nearby frames. Validation also requests the D3D12 debug layer and can slow the game considerably.",
                 "default|Off (default)", "1|Standard", "full|Full report", "validation|Full + D3D12 validation");
@@ -1197,7 +2233,17 @@ namespace Dagger.Launcher
         // ------------------------------------------------ actions
         void SaveAll()
         {
-            try { settings.Save(); bindings.Save(); launcher.Save(); }
+            try
+            {
+                settings.Save();
+                bindings.Save();
+                launcher.Save();
+                if (launcher.Get("ls_enabled", "0") == "1" && !LosslessScaling.IsRunning() && LosslessScaling.FindExe(launcher) != null)
+                {
+                    string lsErr;
+                    LosslessScaling.SyncProfile(launcher, settings, out lsErr);
+                }
+            }
             catch (Exception e) { Status("Could not save: " + e.Message); }
         }
 
@@ -1214,6 +2260,10 @@ namespace Dagger.Launcher
             string compact = launcher.Get("compact_vram", "default");
             if (compact == "0" || compact == "1") psi.EnvironmentVariables["DAGGER_COMPACT_VRAM"] = compact;
             if (launcher.Get("direct_heap", "default") == "0") psi.EnvironmentVariables["DAGGER_HEAP_DIRECT"] = "0";
+            if (launcher.Get("copy_slab_reuse", "default") == "0") psi.EnvironmentVariables["DAGGER_COPY_SLAB_REUSE"] = "0";
+            if (launcher.Get("rt_compact_prebuilt", "default") == "0") psi.EnvironmentVariables["DAGGER_RT_COMPACT_PREBUILT"] = "0";
+            string zlibCap = launcher.Get("dstorage_zlib_cap_mb", "default");
+            if (zlibCap != "default") psi.EnvironmentVariables["DAGGER_DSTORAGE_ZLIB_CAP_MB"] = zlibCap;
             string stable = Paths.Replace + "-stable";
             psi.EnvironmentVariables["DAGGER_SHADER_REPLACE"] = (launcher.Get("shader_set", "default") != "fast" && Directory.Exists(stable)) ? stable : Paths.Replace;
             // Smart alias-pool sharing is governed by cardmem::share_pool() (< 10 GiB GPUs on,
@@ -1223,18 +2273,222 @@ namespace Dagger.Launcher
             return psi;
         }
 
-        void PrepareShaders()
+        void RefreshShaderCacheStats()
         {
-            SaveAll();
-            string title = Path.GetDirectoryName(launcher.Get("title_exe", @"C:\Program Files (x86)\DaggerGame\game_scarlett_master.exe"));
+            if (shaderCacheStats == null) return;
+            System.Threading.Tasks.Task.Factory.StartNew(delegate
+            {
+                int shaderFiles = 0, pipeFiles = 0;
+                long shaderBytes = 0, pipeBytes = 0;
+                try
+                {
+                    string sDir = Path.Combine(Paths.Cache, "shaders");
+                    if (Directory.Exists(sDir))
+                    {
+                        foreach (string f in Directory.EnumerateFiles(sDir, "*", SearchOption.AllDirectories))
+                        {
+                            shaderFiles++;
+                            try { shaderBytes += new FileInfo(f).Length; } catch { }
+                        }
+                    }
+                    string pDir = Path.Combine(Paths.Cache, "pipelines");
+                    if (Directory.Exists(pDir))
+                    {
+                        foreach (string f in Directory.EnumerateFiles(pDir, "*", SearchOption.AllDirectories))
+                        {
+                            pipeFiles++;
+                            try { pipeBytes += new FileInfo(f).Length; } catch { }
+                        }
+                    }
+                }
+                catch { }
+                string summary = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Current cache: {0:N0} shaders ({1:0.00} GB)  |  {2:N0} pipelines ({3:0.00} GB)",
+                    shaderFiles, shaderBytes / (1024.0 * 1024.0 * 1024.0),
+                    pipeFiles, pipeBytes / (1024.0 * 1024.0 * 1024.0));
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (shaderCacheStats != null) shaderCacheStats.Text = summary;
+                }));
+            });
+        }
+
+        void CancelPrepareShaders()
+        {
+            if (shaderPrepProc == null) return;
+            shaderPrepCancelling = true;
             try
             {
-                var psi = BaseInfo("prepare-shaders \"" + title + "\" --pipelines");
-                psi.UseShellExecute = false; psi.CreateNoWindow = false;
-                Process.Start(psi);
-                Status("Preparing shaders in a console window...");
+                if (!shaderPrepProc.HasExited) shaderPrepProc.Kill();
             }
-            catch (Exception e) { Status("Could not start: " + e.Message); }
+            catch { }
+            if (shaderPrepTitle != null) shaderPrepTitle.Text = "Cancelling shader preparation...";
+            Status("Cancelling shader preparation...");
+        }
+
+        void PrepareShaders()
+        {
+            if (shaderPrepProc != null && !shaderPrepProc.HasExited)
+            {
+                Status("Shader preparation is already running.");
+                return;
+            }
+            if (game != null && !game.HasExited)
+            {
+                Status("Close the game before running offline shader preparation.");
+                return;
+            }
+            if (!File.Exists(Paths.Exe))
+            {
+                Status("dagger.exe not found.");
+                return;
+            }
+            SaveAll();
+            string titleExe = launcher.Get("title_exe", @"C:\Program Files (x86)\DaggerGame\game_scarlett_master.exe");
+            string titleDir = Path.GetDirectoryName(titleExe);
+            if (string.IsNullOrEmpty(titleDir) || !Directory.Exists(titleDir))
+            {
+                Status("Game directory not found: " + (titleDir ?? "(empty)"));
+                return;
+            }
+
+            string mode = launcher.Get("shader_prep_mode", "default");
+            string args;
+            string modeLabel;
+            if (mode == "fast")
+            {
+                args = "prepare-shaders \"" + titleDir + "\"";
+                modeLabel = "Fast (Shaders Only)";
+            }
+            else if (mode == "full")
+            {
+                args = "prepare-shaders \"" + titleDir + "\" --pipelines";
+                modeLabel = "Full (Shaders + Pipelines)";
+            }
+            else
+            {
+                int safeJobs = Math.Max(2, Math.Min(8, hwInfo.Threads / 2));
+                args = "prepare-shaders \"" + titleDir + "\" --pipelines --jobs " + safeJobs.ToString(CultureInfo.InvariantCulture);
+                modeLabel = "Balanced (" + safeJobs + " workers, Shaders + Pipelines)";
+            }
+
+            try
+            {
+                var psi = BaseInfo(args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+
+                shaderPrepCancelling = false;
+                shaderPrepWatch = Stopwatch.StartNew();
+                if (shaderPrepStartBtn != null) shaderPrepStartBtn.IsEnabled = false;
+                if (shaderPrepCancelBtn != null) shaderPrepCancelBtn.IsEnabled = true;
+                if (shaderPrepBar != null) { shaderPrepBar.IsIndeterminate = true; shaderPrepBar.Value = 0; }
+                if (shaderPrepTitle != null) shaderPrepTitle.Text = "Scanning game shader containers (" + modeLabel + ")...";
+                if (shaderPrepDetail != null) shaderPrepDetail.Text = "Preparing offline cache in " + Paths.Cache + " ...";
+                Status("Offline shader preparation started (" + modeLabel + ")...");
+
+                string finalSummary = null;
+                string lastError = null;
+                var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+                proc.OutputDataReceived += delegate(object sender, DataReceivedEventArgs ev)
+                {
+                    if (string.IsNullOrEmpty(ev.Data)) return;
+                    string line = ev.Data.Trim();
+                    if (line.StartsWith("PROGRESS ", StringComparison.Ordinal))
+                    {
+                        string[] parts = line.Substring(9).Split('/');
+                        int doneVal, totalVal;
+                        if (parts.Length == 2
+                            && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out doneVal)
+                            && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out totalVal)
+                            && totalVal > 0)
+                        {
+                            double pct = Math.Min(100.0, (doneVal * 100.0) / totalVal);
+                            TimeSpan el = shaderPrepWatch != null ? shaderPrepWatch.Elapsed : TimeSpan.Zero;
+                            string elapsedStr = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)el.TotalMinutes, el.Seconds);
+                            Dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (shaderPrepBar != null)
+                                {
+                                    shaderPrepBar.IsIndeterminate = false;
+                                    shaderPrepBar.Value = pct;
+                                }
+                                if (shaderPrepTitle != null)
+                                {
+                                    shaderPrepTitle.Text = string.Format(
+                                        CultureInfo.InvariantCulture,
+                                        "Preparing shaders — {0:0.0}% ({1:N0} / {2:N0})  •  {3}",
+                                        pct, doneVal, totalVal, elapsedStr);
+                                }
+                                if (shaderPrepDetail != null)
+                                    shaderPrepDetail.Text = "Mode: " + modeLabel + " — already-cached entries are verified and skipped automatically.";
+                            }));
+                        }
+                    }
+                    else if (line.StartsWith("prepared ", StringComparison.OrdinalIgnoreCase))
+                    {
+                        finalSummary = line;
+                    }
+                };
+                proc.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs ev)
+                {
+                    if (string.IsNullOrEmpty(ev.Data)) return;
+                    string line = ev.Data.Trim();
+                    if (line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+                        lastError = line;
+                };
+                proc.Exited += delegate
+                {
+                    int code = -1;
+                    try { code = proc.ExitCode; } catch { }
+                    TimeSpan el = shaderPrepWatch != null ? shaderPrepWatch.Elapsed : TimeSpan.Zero;
+                    string elapsedStr = string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)el.TotalMinutes, el.Seconds);
+                    bool cancelled = shaderPrepCancelling;
+                    try { proc.Dispose(); } catch { }
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        shaderPrepProc = null;
+                        if (shaderPrepStartBtn != null) shaderPrepStartBtn.IsEnabled = true;
+                        if (shaderPrepCancelBtn != null) shaderPrepCancelBtn.IsEnabled = false;
+                        if (shaderPrepBar != null) shaderPrepBar.IsIndeterminate = false;
+                        if (cancelled)
+                        {
+                            if (shaderPrepTitle != null) shaderPrepTitle.Text = "Shader preparation cancelled (" + elapsedStr + ").";
+                            if (shaderPrepDetail != null) shaderPrepDetail.Text = "Already-compiled shaders remain saved in cache and will be skipped next time.";
+                            Status("Shader preparation cancelled.");
+                        }
+                        else if (code == 0)
+                        {
+                            if (shaderPrepBar != null) shaderPrepBar.Value = 100;
+                            if (shaderPrepTitle != null) shaderPrepTitle.Text = "Shader preparation complete in " + elapsedStr + "!";
+                            if (shaderPrepDetail != null) shaderPrepDetail.Text = !string.IsNullOrEmpty(finalSummary) ? finalSummary : "All shaders and pipelines are cached offline.";
+                            Status("Offline shader preparation complete (" + elapsedStr + ").");
+                        }
+                        else
+                        {
+                            if (shaderPrepTitle != null) shaderPrepTitle.Text = "Shader preparation exited with code " + code + ".";
+                            if (shaderPrepDetail != null) shaderPrepDetail.Text = !string.IsNullOrEmpty(lastError) ? lastError : "Check game folder path and available disk/RAM space.";
+                            Status("Shader preparation failed (exit code " + code + ").");
+                        }
+                        RefreshShaderCacheStats();
+                    }));
+                };
+
+                shaderPrepProc = proc;
+                proc.Start();
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+            }
+            catch (Exception e)
+            {
+                if (shaderPrepStartBtn != null) shaderPrepStartBtn.IsEnabled = true;
+                if (shaderPrepCancelBtn != null) shaderPrepCancelBtn.IsEnabled = false;
+                if (shaderPrepBar != null) shaderPrepBar.IsIndeterminate = false;
+                Status("Could not start shader preparation: " + e.Message);
+            }
         }
 
         static string FindFsrDir()
@@ -1294,6 +2548,12 @@ namespace Dagger.Launcher
 
         protected override void OnClosed(EventArgs e)
         {
+            if (shaderPrepProc != null)
+            {
+                try { if (!shaderPrepProc.HasExited) shaderPrepProc.Kill(); } catch { }
+                try { shaderPrepProc.Dispose(); } catch { }
+                shaderPrepProc = null;
+            }
             CloseGameLog();
             base.OnClosed(e);
         }
@@ -1365,12 +2625,47 @@ namespace Dagger.Launcher
             if (report != null && !report.Finished) { Status("Finishing the previous diagnostic report."); return; }
             if (volumeTimer != null) volumeTimer.Stop();
             if (!File.Exists(Paths.Exe)) { Status("dagger.exe not found."); return; }
+            lsStartedByUs = false;
+            bool lsOn = launcher.Get("ls_enabled", "0") == "1";
+            if (lsOn)
+            {
+                // Always prevent double frame generation & ensure clean borderless capture.
+                settings.Set("frame_generation", "off");
+                settings.Set("display_mode", "borderless");
+                settings.Set("motion_blur", "off");
+                RefreshControls();
+            }
             SaveAll();
+            if (lsOn)
+            {
+                string lsErr;
+                bool started;
+                if (!LosslessScaling.EnsureLaunchedForGame(launcher, settings, out started, out lsErr))
+                {
+                    Status(lsErr);
+                    return;
+                }
+                lsStartedByUs = started;
+            }
             EnsureNvidiaProfile(false);
             CloseGameLog();
             string title = launcher.Get("title_exe", @"C:\Program Files (x86)\DaggerGame\game_scarlett_master.exe");
             string budget = launcher.Get("card_budget_mb", BudgetDefault().ToString(CultureInfo.InvariantCulture));
-            var psi = BaseInfo("run \"" + title + "\" --execute --console series-s --card-budget " + budget);
+            // Lossless Scaling allocates ~650-750 MB of DXGI VRAM for capture + LSFG 3.1 optical-flow buffers.
+            // On <= 9.5 GB cards, proactively reserve that headroom from --card-budget so dagger.exe sizes its
+            // streaming pool cleanly from frame 0 and never hits the WDDM PCIe spillover cliff.
+            if (lsOn && hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
+            {
+                long bVal;
+                if (long.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture, out bVal))
+                {
+                    long lsCap = Math.Max(5400, Math.Min(bVal - 650, 6150));
+                    if (lsCap < bVal) budget = lsCap.ToString(CultureInfo.InvariantCulture);
+                }
+            }
+            string consoleProfile = launcher.Get("console_profile", "series-x");
+            if (consoleProfile != "series-x" && consoleProfile != "series-s") consoleProfile = "series-x";
+            var psi = BaseInfo("run \"" + title + "\" --execute --console " + consoleProfile + " --card-budget " + budget);
             string resolution = launcher.Get("resolution", "native");
             if (resolution == "native") { psi.EnvironmentVariables["DAGGER_ULTRAWIDE"] = "1"; psi.EnvironmentVariables.Remove("DAGGER_RESOLUTION"); }
             else psi.EnvironmentVariables["DAGGER_RESOLUTION"] = resolution;
@@ -1382,12 +2677,15 @@ namespace Dagger.Launcher
             }
             else
             {
-                // Auto matches the runtime default: Preset K (Transformer) on all RTX cards
-                // for crisp thin wall lines, clean hair/foliage, and noise-free shadow penumbrae.
-                psi.EnvironmentVariables["DAGGER_DLSS_PRESET"] = "K";
+                // Auto matches hardware generation: Preset K (Transformer) on RTX 40/50,
+                // fast Preset E (CNN) on RTX 20/30 for lower Tensor-core cost and higher FPS.
+                psi.EnvironmentVariables["DAGGER_DLSS_PRESET"] = (hwInfo != null && hwInfo.IsRtx4050) ? "K" : "E";
             }
             string rtxVib = launcher.Get("rtx_dynamic_vibrance", "default");
-            psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE"] = rtxVib == "0" ? "0" : "1";
+            // When Lossless Scaling external overlay is active, bypass driver-level per-frame
+            // RTX Dynamic Vibrance (its adaptive tone-shift fights external HDR/LSFG overlays
+            // and causes color pulsing on camera rotation; in-game shader vibrance stays active).
+            psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE"] = (rtxVib == "0" || lsOn) ? "0" : "1";
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_INTENSITY"] = launcher.Get("rtx_vibrance_intensity", "50");
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_SATURATION"] = launcher.Get("rtx_vibrance_saturation", "50");
             string vib = launcher.Get("vibrance", "default");
@@ -1481,6 +2779,11 @@ namespace Dagger.Launcher
                         if (report != null && !report.Finished) return;
                         volumeTimer.Stop();
                         CloseGameLog();
+                        if (lsStartedByUs && launcher.Get("ls_close_on_exit", "1") != "0")
+                        {
+                            LosslessScaling.StopRunning();
+                            lsStartedByUs = false;
+                        }
                         WindowState = WindowState.Normal;
                         Status(report == null ? "The game closed." : report.WriteError != null
                             ? "Report incomplete. " + report.WriteError
@@ -1540,10 +2843,13 @@ namespace Dagger.Launcher
   <SolidColorBrush x:Key='Bg' Color='#101218'/>
   <SolidColorBrush x:Key='Side' Color='#0B0D12'/>
   <SolidColorBrush x:Key='Card' Color='#161922'/>
+  <SolidColorBrush x:Key='Field' Color='#0F1117'/>
   <SolidColorBrush x:Key='Chip' Color='#22FFFFFF'/>
   <SolidColorBrush x:Key='Line' Color='#232733'/>
   <SolidColorBrush x:Key='Text' Color='#ECEEF3'/>
+  <SolidColorBrush x:Key='Ink' Color='#ECEEF3'/>
   <SolidColorBrush x:Key='Dim' Color='#8A91A2'/>
+  <SolidColorBrush x:Key='Muted' Color='#62697B'/>
   <SolidColorBrush x:Key='Accent' Color='#FF3FA4'/>
   <SolidColorBrush x:Key='AccentDark' Color='#8B2BE2'/>
   <SolidColorBrush x:Key='Hover' Color='#1E222D'/>
@@ -1556,11 +2862,11 @@ namespace Dagger.Launcher
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='ToggleButton'>
-          <Border x:Name='bd' Background='Transparent' Margin='14,2,14,2' CornerRadius='8' Padding='14,10'>
+          <Border x:Name='bd' Background='Transparent' Margin='12,1,12,1' CornerRadius='8' Padding='12,8'>
             <StackPanel Orientation='Horizontal'>
-              <Border x:Name='bar' Width='3' Height='18' CornerRadius='2' Background='{StaticResource Accent}' Margin='-14,0,11,0' Opacity='0'/>
-              <TextBlock Text='{TemplateBinding Tag}' FontFamily='Segoe MDL2 Assets' FontSize='15' VerticalAlignment='Center' Margin='0,0,14,0'/>
-              <ContentPresenter VerticalAlignment='Center' TextBlock.FontSize='14'/>
+              <Border x:Name='bar' Width='3' Height='16' CornerRadius='2' Background='{StaticResource Accent}' Margin='-12,0,9,0' Opacity='0'/>
+              <TextBlock Text='{TemplateBinding Tag}' FontFamily='Segoe MDL2 Assets' FontSize='14' VerticalAlignment='Center' Margin='0,0,12,0'/>
+              <ContentPresenter VerticalAlignment='Center' TextBlock.FontSize='13.5'/>
             </StackPanel>
           </Border>
           <ControlTemplate.Triggers>
@@ -1619,6 +2925,24 @@ namespace Dagger.Launcher
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Background' Value='{StaticResource Accent}'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter TargetName='bd' Property='Opacity' Value='0.42'/><Setter Property='Cursor' Value='Arrow'/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value>
+    </Setter>
+  </Style>
+
+  <Style x:Key='HeroGhostButton' TargetType='Button'>
+    <Setter Property='Cursor' Value='Hand'/>
+    <Setter Property='Template'>
+      <Setter.Value>
+        <ControlTemplate TargetType='Button'>
+          <Border x:Name='bd' CornerRadius='8' Padding='16,8' Background='#B8121622' BorderBrush='#48FFFFFF' BorderThickness='1'>
+            <TextBlock Text='{TemplateBinding Content}' Foreground='White' FontSize='13' FontWeight='SemiBold'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Background' Value='#DC1E2333'/><Setter TargetName='bd' Property='BorderBrush' Value='{StaticResource Accent}'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter TargetName='bd' Property='Opacity' Value='0.42'/><Setter Property='Cursor' Value='Arrow'/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
@@ -1635,6 +2959,7 @@ namespace Dagger.Launcher
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='Background' Value='{StaticResource Hover}'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter TargetName='bd' Property='Opacity' Value='0.42'/><Setter Property='Cursor' Value='Arrow'/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
@@ -1655,6 +2980,11 @@ namespace Dagger.Launcher
               <Setter TargetName='knob' Property='HorizontalAlignment' Value='Right'/>
               <Setter TargetName='knob' Property='Margin' Value='0,0,3,0'/>
               <Setter TargetName='knob' Property='Fill' Value='White'/>
+            </Trigger>
+            <Trigger Property='IsEnabled' Value='False'>
+              <Setter TargetName='track' Property='Background' Value='#1A1E28'/>
+              <Setter TargetName='knob' Property='Fill' Value='#585E6F'/>
+              <Setter Property='Cursor' Value='Arrow'/>
             </Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
@@ -1677,6 +3007,7 @@ namespace Dagger.Launcher
           </Border>
           <ControlTemplate.Triggers>
             <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='{StaticResource Accent}'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter TargetName='bd' Property='Background' Value='#0B0D12'/><Setter TargetName='bd' Property='BorderBrush' Value='#1A1E28'/><Setter Property='Foreground' Value='#62697B'/></Trigger>
           </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
@@ -1711,31 +3042,43 @@ namespace Dagger.Launcher
               <ToggleButton.Template>
                 <ControlTemplate TargetType='ToggleButton'>
                   <Border x:Name='bd' Background='#0F1117' BorderBrush='{StaticResource Line}' BorderThickness='1' CornerRadius='7' Height='34'>
-                    <TextBlock Text='&#xE70D;' FontFamily='Segoe MDL2 Assets' FontSize='10' Foreground='{StaticResource Dim}' HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,12,0'/>
+                    <TextBlock x:Name='chev' Text='&#xE70D;' FontFamily='Segoe MDL2 Assets' FontSize='10' Foreground='{StaticResource Dim}' HorizontalAlignment='Right' VerticalAlignment='Center' Margin='0,0,12,0'/>
                   </Border>
                   <ControlTemplate.Triggers>
                     <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='bd' Property='BorderBrush' Value='#3A4050'/></Trigger>
+                    <Trigger Property='IsEnabled' Value='False'>
+                      <Setter TargetName='bd' Property='Background' Value='#0B0D12'/>
+                      <Setter TargetName='bd' Property='BorderBrush' Value='#1A1E28'/>
+                      <Setter TargetName='chev' Property='Foreground' Value='#454B5B'/>
+                    </Trigger>
                   </ControlTemplate.Triggers>
                 </ControlTemplate>
               </ToggleButton.Template>
             </ToggleButton>
-            <ContentPresenter IsHitTestVisible='False' Content='{TemplateBinding SelectionBoxItem}' Margin='12,0,30,0' VerticalAlignment='Center' TextBlock.FontSize='13'/>
+            <ContentPresenter x:Name='cp' IsHitTestVisible='False' Content='{TemplateBinding SelectionBoxItem}' Margin='12,0,30,0' VerticalAlignment='Center' TextBlock.FontSize='13'/>
             <Popup IsOpen='{TemplateBinding IsDropDownOpen}' Placement='Bottom' AllowsTransparency='True' Focusable='False' PopupAnimation='Fade'>
               <Border Background='#1A1D27' BorderBrush='{StaticResource Line}' BorderThickness='1' CornerRadius='8' Padding='4' Margin='0,4,0,0' MinWidth='{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}' MaxHeight='320'>
                 <ScrollViewer><ItemsPresenter/></ScrollViewer>
               </Border>
             </Popup>
           </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsEnabled' Value='False'>
+              <Setter Property='Foreground' Value='#6C7385'/>
+              <Setter Property='Cursor' Value='Arrow'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
     </Setter>
   </Style>
 
   <Style TargetType='Slider'>
+    <Setter Property='Cursor' Value='Hand'/>
     <Setter Property='Template'>
       <Setter.Value>
         <ControlTemplate TargetType='Slider'>
-          <Grid Height='22'>
+          <Grid x:Name='root' Height='22'>
             <Border Height='4' CornerRadius='2' Background='#2A2F3C' VerticalAlignment='Center'/>
             <Track x:Name='PART_Track'>
               <Track.DecreaseRepeatButton>
@@ -1755,6 +3098,12 @@ namespace Dagger.Launcher
               </Track.Thumb>
             </Track>
           </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsEnabled' Value='False'>
+              <Setter TargetName='root' Property='Opacity' Value='0.45'/>
+              <Setter Property='Cursor' Value='Arrow'/>
+            </Trigger>
+          </ControlTemplate.Triggers>
         </ControlTemplate>
       </Setter.Value>
     </Setter>

@@ -55,6 +55,12 @@ use crate::host::{HostList, host};
 /// `DAGGER_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
 
+static OBJECT_DIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn object_direct_active() -> bool {
+    OBJECT_DIRECT_ACTIVE.load(Ordering::Acquire)
+}
+
 /// `DAGGER_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
@@ -165,6 +171,9 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
+    /// Whether `buffer` is a tiled reserved resource in `crate::poolheap`
+    /// whose tile mappings must land on the graphics queue before copy-queue DMA.
+    tiled: bool,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
     pub(crate) place: crate::cardmem::placeline::Mark,
@@ -292,10 +301,55 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pages of an asking with their last writes, or marks of 2 MiB chunks.
+type Noted = Vec<(usize, u64)>;
+
 thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable lists ([`Scratch`]) for the writes an asking of
+    /// `crate::watch` finds and for its chunk marks (`DAGGER_COLD_SKIP`), so
+    /// refreshes do not allocate and free a fresh one on every range check.
+    static WATCH_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// One of this thread's reusable lists, empty when taken. It is taken out of
+/// its place and not borrowed there: a use inside another use finds the place
+/// empty and works on a list of its own. It goes back emptied, on an unwind
+/// too, and drops its capacity above `KEEP_BYTES` so a single large range does
+/// not pin memory forever.
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -668,8 +722,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -709,7 +763,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -2363,6 +2417,7 @@ impl Shadow {
             object_direct: None,
             readback: None,
             held: Default::default(),
+            tiled: false,
             slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
@@ -2405,14 +2460,21 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
+        let mut is_tiled = false;
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
             let buffer = match &place {
                 crate::poolheap::Where::Placed(heap, offset) => host()?
                     .owned_title_buffer(size, Some((heap, *offset)))
                     .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
-                    .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+                crate::poolheap::Where::Tiled(heap, tiles) => {
+                    let b = host()?
+                        .owned_title_buffer_reserved(size)
+                        .filter(|buffer| crate::poolheap::map(buffer, heap, tiles));
+                    if b.is_some() {
+                        is_tiled = true;
+                    }
+                    b
+                }
             };
             if buffer.is_none() {
                 crate::poolheap::refused();
@@ -2423,10 +2485,7 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+            let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
             slab = Some(placed);
             Some(buffer)
         });
@@ -2441,6 +2500,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.tiled = is_tiled;
         shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2460,6 +2520,10 @@ impl Shadow {
             "host copy: of memory the GPU owns, made in the card's memory"
         );
         Some(shadow)
+    }
+
+    pub(crate) fn is_tiled(&self) -> bool {
+        self.tiled
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
@@ -2636,10 +2700,34 @@ impl Shadow {
         } else {
             None
         };
+        // On Series X with tight (<10 GiB) VRAM, honor `cardmem::may_place` so overflow
+        // buffer objects spill cleanly into L0 shared slabs instead of pushing dedicated
+        // VRAM past DXGI budget into WDDM PCIe page-fault stalls (`over_budget_mb > 0`).
+        // Because L0 shared buffers already reside in CPU-visible system RAM, map them
+        // directly into `objdirect::Direct` (which enforces in-flight fence safety and
+        // falls back to copy_queue if GPU is still reading) so CPU updates write straight
+        // to L0 RAM without bouncing 17 MB/frame twice over PCIe via `copy_queue`!
+        let spill_l0 = crate::console::current() == crate::console::Console::SeriesX
+            && !crate::cardmem::may_place(size);
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
+            None => match crate::ownedslab::shadow_buffer(size, spill_l0) {
+                Some((buffer, placed)) => {
+                    let obj_dir = if spill_l0 {
+                        let mut ptr = std::ptr::null_mut();
+                        // SAFETY: `buffer` is a freshly placed CPU-visible L0 WRITE_BACK buffer
+                        // disjoint from all other live allocations; stays mapped for its lifetime.
+                        let ok = unsafe { buffer.Map(0, None, Some(&mut ptr)) }.is_ok() && !ptr.is_null();
+                        ok.then(|| Box::new(objdirect::Direct::new(ptr.cast::<u8>())))
+                    } else {
+                        None
+                    };
+                    (buffer, obj_dir, Some(placed))
+                }
+                None if spill_l0 => {
+                    let (buffer, map) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+                    (buffer, Some(Box::new(objdirect::Direct::new(map))), None)
+                }
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };
@@ -2650,6 +2738,9 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        if object_direct.is_some() {
+            OBJECT_DIRECT_ACTIVE.store(true, Ordering::Release);
+        }
         shadow.object_direct = object_direct;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -3010,8 +3101,12 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
-        pending.retain(|r| !free.contains(r));
+        if free.len() <= 4 {
+            pending.retain(|r| !free.contains(r));
+        } else {
+            let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
+            pending.retain(|r| !free.contains(r));
+        }
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3140,20 +3235,20 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
-            }) else {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect()
+            };
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3357,7 +3452,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let mut written = Scratch::take(&WATCH_SCRATCH);
+                if let Some(now) = crate::watch::writes_marked_into(first, last, true, None, &mut written) {
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3389,6 +3485,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                drop(written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3476,15 +3573,19 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-                {
+                if let Some(now) = crate::watch::writes_guarded_marked_into(
+                    from,
+                    to,
+                    skip.then_some(&mut *marks),
+                    &mut written,
+                ) {
                     #[cfg(feature = "diagnostics")]
                     {
                         let us = asking.elapsed().as_micros() as u64;
@@ -3511,9 +3612,13 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
-            {
+            if let Some(now) = crate::watch::writes_marked_into(
+                from,
+                to,
+                false,
+                skip.then_some(&mut *marks),
+                &mut written,
+            ) {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3552,9 +3657,12 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
-            {
+            if let Some(now) = crate::watch::writes_guarded_marked_into(
+                from,
+                to,
+                skip.then_some(&mut *marks),
+                &mut written,
+            ) {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {

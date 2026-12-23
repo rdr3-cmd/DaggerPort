@@ -24,6 +24,7 @@ const FRESH_FRAMES: u64 = 4;
 
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static RUNS: AtomicU32 = AtomicU32::new(0);
+static NORMALS_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -53,6 +54,9 @@ struct Textures {
     chaos: ID3D12Resource,
     out_mv: ID3D12Resource,
 }
+
+// SAFETY: D3D12 resources are free-threaded; deferred release via `host::drop_later` is safe.
+unsafe impl Send for Textures {}
 
 struct Pass {
     views: ID3D12DescriptorHeap,
@@ -199,7 +203,11 @@ impl Pass {
                 })
             };
             match make() {
-                Ok(t) => *guard = Some(t),
+                Ok(t) => {
+                    if let Some(old) = guard.replace(t) {
+                        crate::host::drop_later(old);
+                    }
+                }
                 Err(e) => {
                     give_up(format!("texture allocation failed ({w}x{h}: {e})"));
                     return None;
@@ -232,6 +240,14 @@ fn uav_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+/// Output of [`stabilize`]: stabilized render-resolution motion vectors AND
+/// the per-pixel spinning-wheel chaos mask (`R8_UNORM`, both resting in SRV state)
+/// so SVGF can apply dedicated spinning-wheel anti-static denoising at zero extra VRAM.
+pub(crate) struct Stabilized {
+    pub mv: ID3D12Resource,
+    pub chaos: ID3D12Resource,
+}
+
 /// Stabilizes spinning-wheel rotational motion vectors into a new render-resolution
 /// motion vector texture (left in SRV state) for SVGF, DLSS, and FSR 3.1 FG.
 /// Returns `None` if disabled or inputs are incompatible.
@@ -240,7 +256,7 @@ pub(crate) fn stabilize(
     state: &mut crate::draw::State,
     guides: Guides<'_>,
     render: [u32; 2],
-) -> Option<ID3D12Resource> {
+) -> Option<Stabilized> {
     if !enabled() || render[0] == 0 || render[1] == 0 {
         return None;
     }
@@ -377,6 +393,9 @@ pub(crate) fn stabilize(
     state.after_foreign(list);
 
     if RUNS.fetch_add(1, Relaxed) == 0 {
+        if has_normals != 0 {
+            NORMALS_LOGGED.store(true, Relaxed);
+        }
         tracing::info!(
             width = w,
             height = h,
@@ -384,8 +403,14 @@ pub(crate) fn stabilize(
             normals_guided = has_normals != 0,
             "wheel motion stabilizer: active (stabilizing spinning wheel MVs for SVGF, DLSS, and FSR FG)"
         );
+    } else if has_normals != 0 && !NORMALS_LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            width = w,
+            height = h,
+            "wheel motion stabilizer: G-buffer normals attached (flat-road immunity active)"
+        );
     }
-    Some(out_mv)
+    Some(Stabilized { mv: out_mv, chaos })
 }
 
 #[cfg(test)]

@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -466,6 +468,11 @@ pub(crate) struct State {
     /// The staged slots the host list's tables named and made readable
     /// ([`Seen`]).
     seen: Seen,
+    /// 9 KiB L1 direct-mapped memo of `stage::quick` / `stage::take` answers
+    /// synced to `(self.live.serial(), stage::moved())` with branchless 4-word
+    /// key equality: avoids repeated global atomic & `SHARED` RwLock probes
+    /// across thousands of draws per frame.
+    staged_memo: StagedMemo,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -1560,6 +1567,128 @@ enum Source {
 /// views when the list's refreshes are emptied (a title copy,
 /// `HostList::refresh_key`); the textures' when a texture of the list goes
 /// from another use to one that writes it (`HostList::texture_writes`).
+/// Direct-mapped L1 cache of staged descriptor answers (`256` slots × 36 B =
+/// 9 KiB, heap-allocated lazily on first staged bind and reused across resets).
+/// Synced against `(live_serial, stage::moved())` with O(1) generation bump
+/// invalidation and branchless 4-word XOR-OR equality.
+const STAGED_MEMO_SLOTS: usize = 256;
+const STAGED_MEMO_MASK: usize = STAGED_MEMO_SLOTS - 1;
+const STAGED_MEMO_INDEX_MASK: u32 = (1 << 30) - 1;
+const STAGED_MEMO_TEXTURE_BIT: u32 = 1 << 30;
+const STAGED_MEMO_CARRIED_BIT: u32 = 1 << 31;
+
+struct StagedMemoTable {
+    keys: [[u64; 4]; STAGED_MEMO_SLOTS],
+    vals: [u32; STAGED_MEMO_SLOTS],
+}
+
+struct StagedMemo {
+    live: u64,
+    moved: u64,
+    epoch: u32,
+    table: Option<Box<StagedMemoTable>>,
+}
+
+impl Default for StagedMemo {
+    fn default() -> Self {
+        Self { live: 0, moved: 0, epoch: 1, table: None }
+    }
+}
+
+impl StagedMemo {
+    #[inline(always)]
+    fn pack(r: &crate::descriptor::Record, epoch: u32) -> [u64; 4] {
+        [
+            u64::from(r.i) | (u64::from(r.generation) << 32),
+            u64::from(r.carried[0]) | (u64::from(r.carried[1]) << 32),
+            u64::from(r.carried[2]) | (u64::from(r.carried[3]) << 32),
+            u64::from(r.carried[4]) | (u64::from(epoch) << 32),
+        ]
+    }
+
+    #[inline(always)]
+    fn slot_index(k: &[u64; 4]) -> usize {
+        let mut h = k[0] ^ k[1].rotate_left(13) ^ k[2].rotate_left(29) ^ k[3].rotate_left(47);
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h >> 56) as usize) & STAGED_MEMO_MASK
+    }
+
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            if let Some(t) = self.table.as_mut() {
+                t.keys.fill([0; 4]);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.live = 0;
+        self.moved = 0;
+        self.bump_epoch();
+    }
+
+    #[inline]
+    fn sync(&mut self, live: u64, moved: u64) {
+        if self.live != live || self.moved != moved {
+            self.live = live;
+            self.moved = moved;
+            self.bump_epoch();
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, r: &crate::descriptor::Record) -> Option<crate::descriptor::stage::Quick> {
+        let t = self.table.as_deref()?;
+        let k = Self::pack(r, self.epoch);
+        let slot = Self::slot_index(&k);
+        let s = t.keys[slot];
+        // Branchless 4-word equality over all 7 Record fields + generation epoch.
+        if ((s[0] ^ k[0]) | (s[1] ^ k[1]) | (s[2] ^ k[2]) | (s[3] ^ k[3])) == 0 {
+            let v = t.vals[slot];
+            return Some(crate::descriptor::stage::Quick {
+                index: v & STAGED_MEMO_INDEX_MASK,
+                texture: v & STAGED_MEMO_TEXTURE_BIT != 0,
+                carried: v & STAGED_MEMO_CARRIED_BIT != 0,
+            });
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, r: &crate::descriptor::Record, index: u32, texture: bool, carried: bool) {
+        if index > STAGED_MEMO_INDEX_MASK {
+            return;
+        }
+        let k = Self::pack(r, self.epoch);
+        let slot = Self::slot_index(&k);
+        let packed = index
+            | if texture { STAGED_MEMO_TEXTURE_BIT } else { 0 }
+            | if carried { STAGED_MEMO_CARRIED_BIT } else { 0 };
+        let t = self.table.get_or_insert_with(|| {
+            Box::new(StagedMemoTable {
+                keys: [[0; 4]; STAGED_MEMO_SLOTS],
+                vals: [0; STAGED_MEMO_SLOTS],
+            })
+        });
+        t.keys[slot] = k;
+        t.vals[slot] = packed;
+    }
+
+    #[inline]
+    fn quick(&mut self, r: &crate::descriptor::Record) -> Option<crate::descriptor::stage::Quick> {
+        if let Some(q) = self.lookup(r) {
+            return Some(q);
+        }
+        let q = crate::descriptor::stage::quick(r)?;
+        self.insert(r, q.index, q.texture, q.carried);
+        Some(q)
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     /// The state's serial in the order of lists the bits stand under.
@@ -2885,6 +3014,7 @@ impl State {
             held,
             live,
             seen,
+            staged_memo,
             root_uav_slots,
             table_slots,
             persistent_fast,
@@ -2964,6 +3094,7 @@ impl State {
         held.reuse();
         live.end();
         seen.clear();
+        staged_memo.clear();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         for slot in persistent_fast.iter_mut() {
@@ -4068,6 +4199,7 @@ impl State {
                         };
                         let live = self.live.begin();
                         self.seen.begin(list, live);
+                        self.staged_memo.sync(live, crate::descriptor::stage::moved());
                         (heap, host, heap_key, staged_here, list.id(), self.live.serial())
                     })
                 }
@@ -7066,7 +7198,7 @@ impl State {
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if let Some(DecodedRecord::Staged(r)) = record
-            && let Some(q) = stage::quick(&r)
+            && let Some(q) = self.staged_memo.quick(&r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
         {
@@ -7279,7 +7411,7 @@ impl State {
         // nothing to make readable now: the stage does not read it).
         if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
+            && let Some(q) = self.staged_memo.quick(r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
         {
@@ -7351,6 +7483,14 @@ impl State {
                     {
                         self.seen.made_ready(list, n, steady);
                         ready = self.seen.ready(list, n, kind, texture);
+                    }
+                    if why == 0 && stage::moved() == self.staged_memo.moved {
+                        self.staged_memo.insert(
+                            &r,
+                            index,
+                            texture,
+                            matches!(taken.found, Found::Carried),
+                        );
                     }
                     count(staged_kind);
                     as_constants();
@@ -7998,6 +8138,12 @@ impl State {
             },
             None => None,
         };
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, arguments, len, args.span())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -8010,7 +8156,8 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {

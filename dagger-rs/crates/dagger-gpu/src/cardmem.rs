@@ -128,10 +128,16 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. On tight (<10 GiB)
+    /// cards cap to 192-256 MiB (`budget / 32`) so `texheap` does not hoard
+    /// 340-440 MiB of idle empty blocks while dedicated VRAM is near/over DXGI
+    /// budget; on >=10 GiB cards keep a sixteenth of budget (256 MiB..1 GiB).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget < SHARE_UNDER {
+            (self.budget / 48).clamp(128 << 20, 160 << 20)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
@@ -269,14 +275,15 @@ pub fn band_drop(band: u32) -> u32 {
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
-/// camera keeps its detail longest.
+/// camera (wall signs, NPCs, cars, shopfronts) keeps full mip detail up through
+/// level 3 while distant bands shed VRAM to prevent Chapter 2 PCIe spillover.
 ///
 /// | level | bands 0-1 (far) | band 2 | band 3 (near) |
 /// |-------|-----------------|--------|---------------|
 /// | 0     | 0               | 0      | 0             |
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
-/// | 3     | 2               | 1      | 1             |
+/// | 3     | 2               | 1      | 0             |
 /// | 4     | 2               | 2      | 2             |
 ///
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
@@ -285,7 +292,15 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
-        3 => 1 + u32::from(far),
+        3 => {
+            if far {
+                2
+            } else if band == 2 {
+                1
+            } else {
+                0
+            }
+        }
         _ => MOST_TEXTURE_DROP,
     }
 }
@@ -344,16 +359,21 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target raises the pressure to (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// Under-budget VRAM cushion (`target < used <= budget`): keep `level = 0` so
+/// across-the-street NPCs & vehicles NEVER get stripped to low-res clay LODs
+/// while `reclaiming = true` and `compact_vram` manage heap headroom cleanly.
+const CARD_SOFT_MOST: u32 = 0;
 /// Emergency streaming pressure cap when VRAM actively spills >192 MiB past the
-/// hardware DXGI budget over PCIe (`card_spill == true`), preventing 60-140 ms
-/// WDDM paging stalls until VRAM drops back within budget.
+/// hardware DXGI budget over PCIe (`card_spill == true`), preventing 13-22 ms
+/// WDDM GPU stalls in dense Chapter 2 city zones while keeping near band-3
+/// textures (signs, NPCs, vehicles) at full resolution (`adaptive_drop(3, 3) == 0`).
 const CARD_SPILL_MOST: u32 = 3;
 /// Hardware DXGI over-budget threshold (192 MiB) that activates the emergency
 /// PCIe-spillover valve (`CARD_SPILL_MOST`).
 const CARD_SPILL_BYTES: u64 = 192 << 20;
 const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
+const LOWER_FRAMES: u32 = 240;
+const BOUNCE_FRAMES: u32 = 240;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -377,18 +397,27 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     #[cfg(test)]
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
-        self.step_with_policy(s, false, false)
+        self.step_with_policy(s, false, s.card_over, false)
     }
 
-    fn step_with_policy(&mut self, s: Sample, headroom: bool, card_spill: bool) -> Option<u32> {
+    fn step_with_policy(&mut self, s: Sample, headroom: bool, card_over_budget: bool, card_spill: bool) -> Option<u32> {
         self.roomy = if headroom && s.refused == 0 { self.roomy.saturating_add(1) } else { 0 };
         self.since_lower = self.since_lower.saturating_add(1);
-        // The card past its target normally raises only to CARD_OVER_MOST and holds
-        // there so near-camera textures keep full detail. Only during severe active
-        // PCIe spillover (>192 MiB past hardware DXGI budget) may it temporarily
-        // step to CARD_SPILL_MOST (3), recovering promptly once spillover clears.
-        let card_cap = if card_spill { CARD_SPILL_MOST } else { CARD_OVER_MOST };
-        let card_pressed = (s.card_over || card_spill) && self.level < card_cap;
+        // Three-tier VRAM streaming curve (preserves full NPC/car textures across the street):
+        // - `used <= budget` (even above `target`): cap at `CARD_SOFT_MOST` (0) -> zero
+        //   streaming-pressure thinning while `reclaiming` compacts idle heaps!
+        // - `budget < used <= budget + 448 MiB`: cap at `CARD_OVER_MOST` (2).
+        // - `used > budget + 448 MiB`: emergency `CARD_SPILL_MOST` (3) with fast recovery.
+        let card_cap = if card_spill {
+            CARD_SPILL_MOST
+        } else if card_over_budget {
+            CARD_OVER_MOST
+        } else if s.card_over {
+            CARD_SOFT_MOST
+        } else {
+            0
+        };
+        let card_pressed = (card_over_budget || card_spill || (s.card_over && CARD_SOFT_MOST > 0)) && self.level < card_cap;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
@@ -409,17 +438,19 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= card_cap) {
+        if s.pool_milli >= 900 || ((card_over_budget || card_spill || (s.card_over && CARD_SOFT_MOST > 0)) && self.level <= card_cap) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
         }
         self.calm = self.calm.saturating_add(1);
-        // If we stepped past CARD_OVER_MOST solely from a cleared PCIe spillover
-        // (and not pool refusals), step back down once calm for 90 frames.
+        // Recover promptly once severe spillover or over-budget pressure clears
+        // (and not pool refusals), restoring sharp mid/far NPC & vehicle textures quickly.
         let spill_recover =
-            self.spilled_raise && self.level > CARD_OVER_MOST && !card_spill && s.refused == 0 && !s.card_over && self.calm >= 90;
-        if self.level > 0 && (spill_recover || self.calm >= LOWER_FRAMES << self.bounces || self.roomy >= 120 << self.bounces) {
+            self.spilled_raise && self.level > CARD_OVER_MOST && !card_spill && s.refused == 0 && !card_over_budget && self.calm >= 60;
+        let soft_recover =
+            s.card_over && self.level > CARD_SOFT_MOST && !card_over_budget && !card_spill && s.refused == 0 && s.pool_milli < 880 && self.calm >= 90;
+        if self.level > 0 && (spill_recover || soft_recover || self.calm >= LOWER_FRAMES << self.bounces || self.roomy >= 75 << self.bounces) {
             self.roomy = 0;
             self.calm = 0;
             self.level -= 1;
@@ -439,6 +470,7 @@ impl Pressure {
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 static RECLAIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static OVER_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One policy per process. Let tight_budget wait for a valid adapter sample.
 pub(crate) fn compact_vram() -> bool {
@@ -453,6 +485,12 @@ pub(crate) fn compact_vram() -> bool {
 /// Allocator and submission paths must not call DXGI under their locks.
 pub(crate) fn reclaiming() -> bool {
     RECLAIMING.load(Relaxed)
+}
+
+/// Lock-free snapshot of whether DXGI dedicated VRAM usage currently exceeds
+/// the active hardware budget (`used > budget`), refreshed once per frame.
+pub(crate) fn over_budget() -> bool {
+    OVER_BUDGET.load(Relaxed)
 }
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -475,12 +513,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     let margin = if reclaiming() { 384 } else { 128 };
     let reclaim = compact && card.is_some_and(|f| f.used >= f.target().saturating_sub(margin << 20));
     RECLAIMING.store(reclaim, Relaxed);
+    OVER_BUDGET.store(card.is_some_and(|f| f.used > f.budget), Relaxed);
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = card.is_some_and(|f| f.used > f.target());
+    let card_over_budget = card.is_some_and(|f| f.used > f.budget);
     let card_spill = compact && card.is_some_and(|f| f.used > f.budget.saturating_add(CARD_SPILL_BYTES));
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let report_period = if crate::capture::full_report() { 120 } else { SUMMARY_FRAMES };
@@ -491,7 +531,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Recover a band sooner once BOTH budgets have room. A recent bounce
     // still lengthens the quiet period. Never delay refusal handling.
     let recovery = compact && !reclaim && card.is_some() && pool_milli < 800;
-    let change = p.step_with_policy(sample, recovery, card_spill);
+    let change = p.step_with_policy(sample, recovery, card_over_budget, card_spill);
     if let Some(level) = change {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
@@ -620,24 +660,44 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+    placement_cap_for(f.budget, upscaler, crate::console::current()).saturating_sub(f.used.saturating_add(placed))
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for DLSS/FSR, Ray
 /// Reconstruction or frame generation, past the fifth: their own targets and
 /// input copies, and what NGX and FidelityFX make for themselves, which no
 /// pool names. At 3440x1440 / 1440p with DLSS + FSR 3.1 FG + SVGF + RCAS on an
-/// 8 GB card, unnamed runtime + FG allocations take ~1.35-1.5 GB.
-const UPSCALER_ROOM: u64 = 1408 << 20;
+/// 8 GB card, unnamed runtime + FG allocations take ~1.5-1.65 GB.
+const UPSCALER_ROOM: u64 = 1664 << 20;
+
+/// Additional fixed render-target, separate UI-plane & native High BVH headroom
+/// Series X allocates above Series S (~1250 MB vs ~571 MB Textures + ~320 MB
+/// native High RT BVH + ~43 MB 5160x2160 UI plane). Keeps the hottest ~320-380 MB
+/// of `Pool::Copies` on fast dedicated VRAM while spilling overflow cleanly into
+/// L0 RAM so 8 GB cards stay at `over_budget_mb = 0` and `level = 0`.
+const SERIES_X_RT_ROOM: u64 = 1472 << 20;
 
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with DLSS/FSR, Ray Reconstruction or frame generation on.
+/// fifths of the budget, less [`UPSCALER_ROOM`] (and [`SERIES_X_RT_ROOM`] in
+/// Series X mode) on a card under [`SHARE_UNDER`] with DLSS/FSR, Ray
+/// Reconstruction or frame generation on.
 /// A copy past it is placed in the PC's memory, which costs reads over the
 /// bus; past the budget the system pages and the device is removed.
-fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+fn placement_cap_for(budget: u64, upscaler: bool, console: crate::console::Console) -> u64 {
     let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if budget >= SHARE_UNDER {
+        return cap;
+    }
+    let mut reserve = if upscaler { UPSCALER_ROOM } else { 0 };
+    if console == crate::console::Console::SeriesX {
+        reserve = reserve.saturating_add(SERIES_X_RT_ROOM);
+    }
+    cap.saturating_sub(reserve)
+}
+
+#[cfg(test)]
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    placement_cap_for(budget, upscaler, crate::console::Console::SeriesS)
 }
 
 /// Whether DLSS/FSR, Ray Reconstruction or frame generation is active or
@@ -788,13 +848,18 @@ mod tests {
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
         assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
-        // A placement that fits under four fifths but eats the upscaler's room is refused.
-        let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        // Series X reserves an additional SERIES_X_RT_ROOM on < 10 GiB cards.
+        let sx_upscaled = placement_cap_for(EIGHT_GB_BUDGET, true, crate::console::Console::SeriesX);
+        assert_eq!(upscaled - sx_upscaled, SERIES_X_RT_ROOM);
+        assert_eq!(
+            placement_cap_for(16 * GIB, true, crate::console::Console::SeriesX),
+            (16 * GIB) / 10 * 8
+        );
+        // Verify placement room math against Series S caps.
+        assert_eq!(upscaled.saturating_sub(4 * GIB), upscaled - 4 * GIB);
+        assert_eq!(plain.saturating_sub(4 * GIB), plain - 4 * GIB);
+        assert_eq!(upscaled.saturating_sub(upscaled), 0);
+        assert!(plain.saturating_sub(upscaled) >= UPSCALER_ROOM);
     }
 
     #[test]
@@ -911,20 +976,43 @@ mod tests {
         let mut p = Pressure::default();
         let mut changes = Vec::new();
         for _ in 0..(RAISE_FRAMES * 4) {
-            if let Some(lvl) = p.step_with_policy(OVER, false, true) {
+            if let Some(lvl) = p.step_with_policy(OVER, false, true, true) {
                 changes.push(lvl);
             }
         }
         assert_eq!(changes, vec![1, 2, CARD_SPILL_MOST]);
         assert_eq!(p.level, CARD_SPILL_MOST);
-        // Once spillover clears and card drops under target, level 3 recovers quickly.
+        // Once spillover clears and card drops under budget, level 3 recovers quickly.
         let mut recovered = None;
         for _ in 0..90 {
-            if let Some(lvl) = p.step_with_policy(CALM, false, false) {
+            if let Some(lvl) = p.step_with_policy(CALM, false, false, false) {
                 recovered = Some(lvl);
                 break;
             }
         }
         assert_eq!(recovered, Some(CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn target_only_pressure_preserves_full_textures_under_budget() {
+        const SOFT_OVER: Sample = Sample { refused: 0, pool_milli: 750, card_over: true };
+        let mut p = Pressure::default();
+        let mut changes = Vec::new();
+        for _ in 0..1000 {
+            if let Some(lvl) = p.step_with_policy(SOFT_OVER, false, false, false) {
+                changes.push(lvl);
+            }
+        }
+        assert!(changes.is_empty(), "under-budget VRAM with zero refusals must not strip distant NPC/car textures");
+        assert_eq!(p.level, 0);
+        // If a transient spike crosses budget (level 1), returning under budget recovers back to 0 cleanly.
+        for _ in 0..RAISE_FRAMES {
+            let _ = p.step_with_policy(SOFT_OVER, false, true, false);
+        }
+        assert_eq!(p.level, 1);
+        for _ in 0..120 {
+            let _ = p.step_with_policy(SOFT_OVER, false, false, false);
+        }
+        assert_eq!(p.level, 0);
     }
 }

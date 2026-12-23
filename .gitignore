@@ -69,6 +69,7 @@
 /settings.ini
 /bindings.ini
 /uw-options.ini
+/ultrawide/
 /dagger-pso-lib*.bin
 
 # Local staging, backups, IDE/agent folders & temporary dev files

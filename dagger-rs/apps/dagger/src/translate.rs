@@ -18,6 +18,8 @@ use dagger_shader::{io, resource};
 use crate::shader::{MAX_FILE, Source, sources};
 use dagger_hle::modules::d3d12x::shader_replace;
 
+mod discovery;
+
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -891,22 +893,35 @@ impl Batcher {
 const PREPARE_BATCH: usize = 256 << 20;
 
 fn input_files(paths: &[PathBuf]) -> impl Iterator<Item = walkdir::DirEntry> {
-    paths.iter().flat_map(walkdir::WalkDir::new).filter_map(Result::ok).filter(|entry| {
-        entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
-    })
+    paths
+        .iter()
+        .flat_map(|root| {
+            walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+                if !e.file_type().is_dir() || e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !name.eq_ignore_ascii_case("rs-cache")
+                    && !name.eq_ignore_ascii_case("cache")
+                    && !name.eq_ignore_ascii_case("logs")
+            })
+        })
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_file() && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE)
+        })
 }
 
-/// Visit a file's readable containers, including duplicates that can still
-/// supply a shader if another file disappears before translation.
+/// Visit a file's readable containers in 1 MiB streaming windows, including
+/// duplicates that can still supply a shader if another file disappears before
+/// translation. Keeps peak RAM usage low on 16 GB systems.
 fn visit_containers(path: &Path, mut visit: impl FnMut(std::borrow::Cow<'_, [u8]>)) -> bool {
-    let Ok(data) = std::fs::read(path) else { return false };
     let mut found = false;
-    for src in sources(&data) {
-        if let Some(bytes) = src.bytes() {
-            found = true;
-            visit(bytes);
-        }
-    }
+    let _ = discovery::visit(path, |bytes| {
+        found = true;
+        visit(bytes);
+        true
+    });
     found
 }
 
