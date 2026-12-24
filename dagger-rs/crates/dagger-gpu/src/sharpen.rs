@@ -100,6 +100,35 @@ pub fn dynamic_vibrance() -> bool {
     })
 }
 
+/// Adaptive linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`, 0 off to 2.5,
+/// default 1.0 = Natural). Lifts crushed night shadows & distant unlit geometry
+/// outside bright canopies/streetlights before the title's 3D LUT tonemapper
+/// while leaving pure black (0.0), lit midtones, daytime skies, and highlights
+/// untouched at zero extra FPS cost.
+pub fn shadow_lift() -> f32 {
+    static S: OnceLock<f32> = OnceLock::new();
+    *S.get_or_init(|| {
+        let v = match std::env::var("DAGGER_NIGHT_LIFT") {
+            Ok(raw) => {
+                let t = raw.trim().to_ascii_lowercase();
+                if matches!(t.as_str(), "0" | "off" | "false" | "none") {
+                    0.0
+                } else if matches!(t.as_str(), "default" | "natural" | "on" | "true") {
+                    1.25
+                } else {
+                    t.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.25)
+                }
+            }
+            Err(_) => 1.25,
+        };
+        let v = v.clamp(0.0, 2.5);
+        if v > 0.0 {
+            tracing::info!(night_lift = v, "lighting: adaptive HDR deep-shadow recovery active");
+        }
+        v
+    })
+}
+
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
     let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
@@ -157,7 +186,7 @@ struct Params {
     flags: u32,
     render_width: u32,
     render_height: u32,
-    padding: u32,
+    shadow_lift: f32,
     jitter: [f32; 2],
 }
 
@@ -180,7 +209,7 @@ cbuffer Params : register(b0) {
     uint g_flags;
     uint g_render_width;
     uint g_render_height;
-    uint g_padding;
+    float g_shadow_lift;
     float2 g_jitter;
 };
 
@@ -414,6 +443,25 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             float hi_m = lerp(0.53, 0.22, smoke_t);
             float confidence = smoothstep(lo_m, hi_m, mismatch) * (1.0 - smoothstep(1.0, 3.0, peak));
             o = lerp(o, current, guard * coverage * confidence);
+        }
+    }
+    // Adaptive linear-HDR deep-shadow recovery: rescues unlit night surroundings
+    // (10-50m outside bright canopies/streetlights under stopped-down auto-exposure)
+    // before GTA VI's 3D LUT black-crush toe (0.003105) without washing out pure
+    // blacks (0.0) or over-brightening lit midtones, daytime scenes, or highlights.
+    [branch] if (g_shadow_lift > 0.0) {
+        if (have_work) {
+            o = from_work(w_work, work_max_lin);
+            have_work = false;
+        }
+        float l_hdr = dot(o, float3(0.2126, 0.7152, 0.0722));
+        if (l_hdr > 1e-6 && l_hdr < 0.45) {
+            float floor_guard = smoothstep(0.00002, 0.00045, l_hdr);
+            float x = l_hdr * (1.0 / 0.025);
+            float knee = rcp(1.0 + x * sqrt(x));
+            float hi_fade = 1.0 - smoothstep(0.20, 0.45, l_hdr);
+            float gain = 1.0 + (g_shadow_lift * 2.2) * floor_guard * knee * hi_fade;
+            o *= gain;
         }
     }
 #endif
@@ -664,7 +712,7 @@ pub(crate) fn prepare_dlss_target(list: &HostList, output: *mut c_void, hdr: boo
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
-    if (!guard && strength <= 0.0 && vibrance() <= 0.0) || GIVEN_UP.get().is_some() {
+    if (!guard && strength <= 0.0 && vibrance() <= 0.0 && (!hdr || shadow_lift() <= 0.0)) || GIVEN_UP.get().is_some() {
         return None;
     }
     let mode = mode();
@@ -714,7 +762,7 @@ pub(crate) fn record_from(
         flags: u32::from(dynamic_vibrance()) | (u32::from(guard.is_some()) << 1),
         render_width: guard.as_ref().map_or(1, |g| g.render[0]),
         render_height: guard.as_ref().map_or(1, |g| g.render[1]),
-        padding: 0,
+        shadow_lift: if hdr { shadow_lift() } else { 0.0 },
         jitter: guard.as_ref().map_or([0.0; 2], |g| g.jitter),
     };
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };

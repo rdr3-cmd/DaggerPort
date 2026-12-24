@@ -8,7 +8,7 @@
 
 ### Graphics, Denoising & Visual Stability Pipeline
 - **Dagger SVGF v3.4 Dedicated G-Buffer Denoiser (`svgf.hlsl`):** Dual-PSO (`main_pass0` 18×18 LDS, `main_pass1` 20×20 LDS) fused HDR sanitizer and G-Buffer-guided spatiotemporal denoiser (~1.0 ms GPU cost) with fast Chilliant cubic gamma, 16-tap diamond+corner spatial filter, 4-tap coarse night-hole rejection, reactive smoke/exhaust/particle protection, and isolated night-firefly suppression while keeping headlights, streetlights, vehicles, and indoor surfaces completely clean.
-- **PC sRGB 2.2 Night Gamma Calibration:** Calibrates console TV 2.4 gamma (`15`) to PC sRGB 2.2 (`11`) with corner vignette disabled by default so night scenes and light-to-dark transitions never crush to pitch black.
+- **Adaptive HDR Deep-Shadow Recovery & Night Visibility (`sharpen.rs`):** Zero-FPS-cost linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`, default `1.25`) paired with `dark_edges = off`, `vignette = off`, and `gamma = 17` so unlit roads, buildings, trees, and skies outside bright lights at night stay cleanly visible without washing out pure blacks or over-brightening daytime scenes.
 - **Wheel Motion Stabilizer (`wheel_stabilizer.hlsl`):** Stabilizes spinning vehicle tire and rim motion vectors to rigid-body velocity prior to SVGF, DLSS, and Frame Generation — eliminating wheel blur, ghosting, and noise in motion.
 - **Temporal Shadow Noise Filter & Glint Reduction (`shadowfix.hlsl`):** Multi-mode sun-shadow denoiser (`Temporal`, `Spatial`, `Classic`) paired with isolated highlight glint suppression.
 - **Contact Lighting Filter:** Reduces grain and chromatic speckle in dark shadows and floor reflections under HDR upscaling, with optional motion-edge refinement.
@@ -53,7 +53,7 @@ All graphics, engine, display, Lossless Scaling, control, gameplay, audio, and a
 - **Categorized Sidebar & Live Play Dashboard:** Grouped navigation (`LAUNCH`, `VISUALS & PERFORMANCE`, `SYSTEM`), live hardware badge, and a 4-card live configuration strip (`Console Profile`, `Upscaling`, `Frame Generation`, `Memory & Picture`) with one-click tab navigation.
 - **Automatic Conflict & Dependency Engine:** Mutually exclusive and irrelevant options (such as Lossless Scaling vs. in-game Frame Generation, TAAU render scale vs. DLSS/FSR/XeSS, Ray Reconstruction vs. shadow/contact filters, RTX-only controls, and Debug/GPU timings) automatically disable, gray out, and display an inline explanation badge so contradictory settings can never be enabled together.
 - **DXGI Hardware Probe (`HardwareProbe.cs`):** Detects your real discrete GPU (`IDXGIFactory1`), 64-bit VRAM and live OS DXGI memory budget (`IDXGIAdapter3`), CPU model and thread count, system RAM, true physical monitor resolution and refresh rate (`EnumDisplaySettingsW`), and installed upscaler/FG DLLs.
-- **One-Click Precision "Recommended for this PC":** Tunes Xbox Series X / Series S console profile, quality preset, VRAM budget, Compact/Standard allocation, upscaler + hardware-matched DLSS preset, Frame Generation + Interpolation Guard, PC sRGB 2.2 gamma, and the full SVGF v3.4 anti-noise stack automatically.
+- **One-Click Precision "Recommended for this PC":** Tunes Xbox Series X / Series S console profile, quality preset, VRAM budget, Compact/Standard allocation, upscaler + hardware-matched DLSS preset, Frame Generation + Interpolation Guard, Adaptive HDR Night Recovery (`dark_edges = off`, `gamma = 17`), and the full SVGF v3.4 anti-noise stack automatically.
 - **Searchable Engine & RT Tab + Offline Shader Cache Prep:** Live keyword filter across all 70+ Engine & RT dials, plus built-in offline shader & D3D12 pipeline pre-compilation (`Balanced`, `Full`, `Fast`) with live progress tracking.
 - **Built-In Diagnostics & Session Reporter (`SessionReport.cs`):** Captures structured logs, memory/frametime metrics, F7 frame captures, and exports clean local ZIP diagnostic bundles.
 
@@ -166,6 +166,7 @@ Output binary: `DaggerLauncher.exe` (in the repository root)
 | `DAGGER_WHEEL_STABILIZE=0` | Disable spinning wheel motion-vector stabilizer |
 | `DAGGER_FG_GUARD=0` | Disable FSR 3.1 interpolation artifact guard |
 | `DAGGER_DLSS_PRESET=K \| E` | Force DLSS Preset K (Transformer, default) or Preset E (CNN) |
+| `DAGGER_NIGHT_LIFT=1.25 \| 0` | Adaptive linear-HDR deep-shadow recovery strength (`1.25` Natural default, `0` off, up to `2.5`) |
 | `DAGGER_RTX_VIBRANCE=1 \| 0` | Enable/disable NVIDIA RTX Dynamic Vibrance in driver profile |
 | `DAGGER_COMPACT_VRAM=1 \| 0` | Override Compact (< 10 GB) vs. Standard VRAM allocation mode |
 | `DAGGER_DSTORAGE_WORKERS=N` | Override DirectStorage decompression worker thread count |

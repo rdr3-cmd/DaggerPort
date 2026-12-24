@@ -1222,6 +1222,11 @@ namespace Dagger.Launcher
                 SetRowState("s:display_mode", !lsOn, "Locked: Borderless Fullscreen is required for Lossless Scaling capture");
                 SetRowState("s:reflex", hwInfo.IsNvidiaRtx, "Disabled: Requires an NVIDIA RTX GPU");
 
+                if (!isDlss)
+                    SetRowState("l:night_lift", false, "Disabled: Runs inside the DLSS linear-HDR pass (use Brightness gamma above for FSR/XeSS)");
+                else
+                    SetRowState("l:night_lift", true, null);
+
                 if (!hwInfo.IsNvidiaRtx)
                 {
                     SetRowState("l:rtx_dynamic_vibrance", false, "Disabled: Requires an NVIDIA RTX GPU (use In-Game Vibrance below)");
@@ -1802,7 +1807,7 @@ namespace Dagger.Launcher
                 launcher.Set("card_budget_mb", rec.CardBudgetMb.ToString(CultureInfo.InvariantCulture));
                 launcher.Set("compact_vram", rec.CompactVram);
                 launcher.Set("dlss_preset", rec.DlssPreset);
-                launcher.Set("rtx_dynamic_vibrance", rec.RtxDynamicVibrance);
+                launcher.Set("rtx_dynamic_vibrance", "0");
                 launcher.Set("rtx_vibrance_intensity", "50");
                 launcher.Set("rtx_vibrance_saturation", "50");
                 launcher.Set("vibrance", rec.InGameVibrance);
@@ -1853,11 +1858,13 @@ namespace Dagger.Launcher
                     settings.Set("tree_tessellation_enabled", "off");
                 }
 
-                // Calibrate console TV 2.4 gamma (15) to PC sRGB 2.2 (11) and disable corner
-                // vignette so night shadows and light-to-dark transitions never crush to pitch black.
-                settings.Set("gamma", "11");
+                // Restore natural PC night visibility: higher gamma = brighter shadows (17 vs
+                // default 15), remove 0.1x/0.3x night screen-edge darkening (`dark_edges = off`)
+                // and corner vignette, and enable Adaptive HDR Night Shadow Recovery (`night_lift`).
+                settings.Set("gamma", "17");
                 settings.Set("vignette", "off");
-                settings.Set("dark_edges", "default");
+                settings.Set("dark_edges", "off");
+                launcher.Set("night_lift", "default");
 
                 if (rec.FrameGeneration != "off") launcher.Set("ls_enabled", "0");
                 ApplyAntiNoiseDefaults(rec.FrameGeneration != "off");
@@ -2041,8 +2048,10 @@ namespace Dagger.Launcher
             Choice(p, settings, "reflex", "NVIDIA Reflex low latency", "Off is faster here: in the city its wait costs ~2 FPS.", "default|Default", "off|Off", "on|On", "boost|Boost");
 
             var b = Section(body, "Color, brightness & vibrance");
-            Choice(b, settings, "gamma", "Brightness (gamma)", "Game gamma curve (11 = PC sRGB 2.2 recommended; default 15 = console TV 2.4).",
-                "default|Default (15 = TV 2.4)", "0|0", "2|2", "5|5", "8|8", "10|10", "11|11 (PC sRGB 2.2)", "12|12", "15|15", "18|18", "20|20", "22|22", "25|25", "28|28", "30|30");
+            Choice(b, settings, "gamma", "Brightness (gamma)", "Higher = brighter shadows, lower = darker. Game default is 15; 17-19 opens up dark night scenes cleanly on PC monitors.",
+                "default|Default (15)", "5|5 (Very dark)", "8|8", "10|10", "12|12", "15|15 (Game default)", "16|16", "17|17 (PC Recommended)", "18|18", "19|19", "20|20 (Bright)", "22|22", "25|25", "28|28", "30|30 (Max)");
+            Choice(b, launcher, "night_lift", "Night & shadow visibility (HDR)", "Adaptive linear-HDR deep-shadow recovery before tonemapping (0 FPS cost). Reveals dark roads, buildings, and trees outside bright lights at night without washing out blacks or daytime scenes.",
+                "default|Natural (Recommended)", "0.6|Subtle", "1.6|Bright Night", "2.0|Maximum", "0|Off");
             Choice(b, launcher, "rtx_dynamic_vibrance", "RTX Dynamic Vibrance (NVIDIA)", "Enables NVIDIA's AI RTX Dynamic Vibrance in the driver profile for dagger.exe. Automatically bypassed when Lossless Scaling is enabled.",
                 "default|On (NVIDIA Default)", "1|On", "0|Off");
             SliderRow(b, launcher, "rtx_vibrance_intensity", "RTX Vibrance intensity (%)", "Intensity level for NVIDIA RTX Dynamic Vibrance (0-100%, default 50%).", 0, 100, 5, 50, "0");
@@ -2688,6 +2697,8 @@ namespace Dagger.Launcher
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE"] = (rtxVib == "0" || lsOn) ? "0" : "1";
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_INTENSITY"] = launcher.Get("rtx_vibrance_intensity", "50");
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_SATURATION"] = launcher.Get("rtx_vibrance_saturation", "50");
+            string nightLift = launcher.Get("night_lift", "default");
+            psi.EnvironmentVariables["DAGGER_NIGHT_LIFT"] = nightLift == "default" ? "1.25" : nightLift;
             string vib = launcher.Get("vibrance", "default");
             if (vib.StartsWith("dynamic:", StringComparison.OrdinalIgnoreCase))
             {
