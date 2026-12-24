@@ -938,13 +938,22 @@ fn place_bump(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
 
 /// Places an owned GPU-only title buffer (`ID3D12Device10::CreatePlacedResource2`)
 /// into a reusable 4 MiB copy slab (or legacy bump slab when `DAGGER_COPY_SLAB_REUSE=0`).
+#[allow(dead_code)]
 pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
+    owned_buffer_in(size, false)
+}
+
+/// Like [`owned_buffer`], placing into L0 shared slabs when `shared` is `true`
+/// so `< 10 GiB` GPUs keep dedicated VRAM free for render targets and textures.
+#[allow(dead_code)]
+pub(crate) fn owned_buffer_in(size: u64, shared: bool) -> Option<(ID3D12Resource, Placed)> {
     if size == 0 || size > LARGEST {
         return None;
     }
     let host = crate::host::host()?;
     if reuse_enabled() {
-        let take = take_reuse(size, false)?;
+        let take = take_reuse(size, shared)?;
+        let reused = take.reused;
         let Some(buffer) = host
             .owned_title_buffer(size, Some((&take.heap, take.offset)))
             .filter(|b| crate::poolheap::hold(b, &take.heap))
@@ -952,12 +961,29 @@ pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
             abort_reuse_take(take);
             return None;
         };
+        if shared && reused {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: fresh placed buffer in CPU-visible WRITE_BACK heap; disjoint from all live buffers.
+            if unsafe { buffer.Map(0, None, Some(&mut ptr)) }.is_err() || ptr.is_null() {
+                abort_reuse_take(take);
+                return None;
+            }
+            // SAFETY: `ptr` points to `size` writable bytes of this buffer.
+            unsafe {
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
+                buffer.Unmap(0, None);
+            }
+        }
         if !attach_slot_guard(&buffer, take) {
             return None;
         }
         Some((buffer, Placed { inner: PlacedInner::Managed }))
     } else {
-        let (heap, offset, placed) = place_bump(size)?;
+        let (heap, offset, placed) = if shared {
+            SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true, HEAP))?
+        } else {
+            place_bump(size)?
+        };
         let buffer = host
             .owned_title_buffer(size, Some((&heap, offset)))
             .filter(|b| crate::poolheap::hold(b, &heap))?;

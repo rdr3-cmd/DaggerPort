@@ -710,15 +710,18 @@ fn input_copies(
             );
         }
         if crate::cardmem::under_pressure() {
+            // Streamline DLSS FG only holds 1 active input pair (retired at present),
+            // whereas triple-buffered FSR 2x needs 2 matching spares to avoid runtime
+            // CreateCommittedResource stalls. Saving 1 spare under DLSS FG frees
+            // ~18-24 MB VRAM at Quality / Ultra Quality.
+            let max_spares = if chosen() == Generator::Fsr { 2 } else { 1 };
             let mut evicted_pairs = Vec::new();
             let mut spares = 0usize;
             pool.retain(|pair| {
                 if Arc::strong_count(pair) > 1 {
                     return true;
                 }
-                // Keep 2 matching idle spares so triple-buffered FSR FG 2x never
-                // hits synchronous CreateCommittedResource stalls during gameplay.
-                if pair.made_for == made_for && pair.made_for_wheel == made_for_wheel && spares < 2 {
+                if pair.made_for == made_for && pair.made_for_wheel == made_for_wheel && spares < max_spares {
                     spares += 1;
                     return true;
                 }
@@ -784,7 +787,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
             }
         },
     };
-    let Some(copies) = input_copies(depth, vectors, d.wheel_chaos) else {
+    // Only AMD FSR 2x `interpolation_guard` reads `wheel_chaos`; Streamline DLSS FG
+    // and XeSS FG never touch it. Skipping the extra copy under DLSS FG saves both
+    // render-res VRAM and a full-frame GPU CopyResource + 4 barriers every frame.
+    let copy_wheel = (chosen() == Generator::Fsr).then_some(d.wheel_chaos).flatten();
+    let Some(copies) = input_copies(depth, vectors, copy_wheel) else {
         pending_input(title_list, None);
         return;
     };
@@ -811,7 +818,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
             post.push(transition(ov, D3D12_RESOURCE_STATE_COPY_SOURCE, ALL_SRV));
             list.keep(ov);
         }
-        if let (Some(wc_src), Some(wc_dst)) = (d.wheel_chaos, copies.wheel_chaos.as_ref()) {
+        if let (Some(wc_src), Some(wc_dst)) = (copy_wheel, copies.wheel_chaos.as_ref()) {
             pre.push(transition(wc_dst, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST));
             pre.push(transition(wc_src, ALL_SRV, D3D12_RESOURCE_STATE_COPY_SOURCE));
             post.push(transition(wc_dst, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST));
@@ -821,7 +828,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
         list.list.ResourceBarrier(&pre);
         list.list.CopyResource(&copies.depth, depth);
         list.list.CopyResource(&copies.vectors, d.vectors_override.unwrap_or(vectors));
-        if let (Some(wc_src), Some(wc_dst)) = (d.wheel_chaos, copies.wheel_chaos.as_ref()) {
+        if let (Some(wc_src), Some(wc_dst)) = (copy_wheel, copies.wheel_chaos.as_ref()) {
             list.list.CopyResource(wc_dst, wc_src);
         }
         list.list.ResourceBarrier(&post);

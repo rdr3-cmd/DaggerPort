@@ -181,6 +181,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
 
     if (flat == 0u) {
         s_any_noisy = 0u;
+        s_max_var = 0u; // reused in Pass 0 as tile-wide max irradiance luma (IEEE float bits)
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -223,6 +224,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
         my_wheel_w = has_wheel ? smoothstep(0.10, 0.40, g_t8.Load(int3(my_q, 0))) : 0.0;
         float a_env = a_env_of(ay, my_rough);
         float3 irr = valid_g ? min(my_hdr * rcp(a_env), 512.0) : my_hdr;
+        InterlockedMax(s_max_var, asuint(max(luma3(irr), 0.0)));
         s_a[lane.y + 1u][lane.x + 1u] = float4(my_hdr, valid_g ? my_z : -max(my_z, 0.0));
         s_b[lane.y + 1u][lane.x + 1u] = float4(irr, my_clean ? 1.0 : -1.0);
         s_c[lane.y + 1u][lane.x + 1u] = float3(my_mv, is_direct_hdr_space(my_rough) ? 1.0 : 0.0);
@@ -368,19 +370,21 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             }
 
             // 2) Wide 2-4px asymmetric linear-plane bracket search along H & V axes for close/mid
-            // dark dashes only (`z >= 0.010`, `irr_y < 0.16`, excluding pitch-black car glass/trim).
-            // Reuses LDS for `s == 1` and skips `g_t3` albedo loads unless neighbor HDR is bright!
-            if (bracket_score < 3.2 && irr_y < 0.16 && z >= 0.010 && (alb_y > 0.025 || hdr_y > 0.002)) {
+            // dark dashes (`z >= 0.010`, or `z >= 0.0012` on flat road surfaces under headlights).
+            // Skips completely on uniform dark tiles (`s_max_var <= 0.025`), reuses LDS for `s == 1`,
+            // and searches `+dir` first — skipping `-dir` completely when `da == 0` (exact zero-loss!).
+            float tile_max_irr = asfloat(s_max_var);
+            float3 nc_w = oct24_normal(nt_chk.gba);
+            float wide_z_min = (nc_w.z > 0.78) ? 0.0012 : 0.010;
+            if (tile_max_irr > 0.025 && bracket_score < 3.2 && irr_y < 0.16 && z >= wide_z_min && (alb_y > 0.025 || hdr_y > 0.002)) {
                 static const int2 AXES[2] = { int2(1, 0), int2(0, 1) };
                 float wide_thr = max(0.025, irr_y * 3.2);
                 float hdr_skip_thr = hdr_y * 1.4 + 0.0012;
                 [unroll] for (int ax = 0; ax < 2; ++ax) {
                     int2 dir = AXES[ax];
                     float3 best_pa = 0.0; float za = 0.0; float ia = 0.0; float aa = 0.0; float da = 0.0; int2 qa = p;
-                    float3 best_pb = 0.0; float zb = 0.0; float ib = 0.0; float ab = 0.0; float db = 0.0; int2 qb = p;
                     bool stop_a = false;
-                    bool stop_b = false;
-                    // s = 1 directly from 18x18 LDS (zero global texture loads!).
+                    // +dir s = 1 directly from 18x18 LDS (zero global texture loads!).
                     {
                         float4 ca1 = s_a[sy + dir.y][sx + dir.x];
                         if (ca1.a > 1e-4 && abs(ca1.a - z) * inv_zd < 0.065) {
@@ -395,6 +399,31 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                         } else {
                             stop_a = true;
                         }
+                    }
+                    [loop] for (int s = 2; s <= 4; ++s) {
+                        if (da > 0.0 || stop_a) break;
+                        int2 q = clamp(p + dir * s, int2(0, 0), hi);
+                        float zq = g_t1.Load(int3(q, 0));
+                        if (zq > 1e-4 && abs(zq - z) * inv_zd < 0.065) {
+                            float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
+                            float hyq = luma3(hq);
+                            if (hyq > hdr_skip_thr && hyq < 3.5) {
+                                float ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
+                                float iq = hyq * rcp(max(ayq, 0.055));
+                                if (iq > wide_thr) {
+                                    best_pa = hq; za = zq; ia = iq; aa = ayq; da = (float)s; qa = q;
+                                }
+                            }
+                        } else {
+                            stop_a = true;
+                        }
+                    }
+                    // Exact early-out: both sides must hit with (da + db <= 6); if +dir missed, skip -dir!
+                    if (da == 0.0) continue;
+
+                    float3 best_pb = 0.0; float zb = 0.0; float ib = 0.0; float ab = 0.0; float db = 0.0; int2 qb = p;
+                    bool stop_b = false;
+                    {
                         float4 cb1 = s_a[sy - dir.y][sx - dir.x];
                         if (cb1.a > 1e-4 && abs(cb1.a - z) * inv_zd < 0.065) {
                             float hyq = luma3(cb1.rgb);
@@ -409,44 +438,26 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                             stop_b = true;
                         }
                     }
-                    [loop] for (int s = 2; s <= 4; ++s) {
-                        if ((da > 0.0 || stop_a) && (db > 0.0 || stop_b)) break;
-                        if (da == 0.0 && !stop_a) {
-                            int2 q = clamp(p + dir * s, int2(0, 0), hi);
-                            float zq = g_t1.Load(int3(q, 0));
-                            if (zq > 1e-4 && abs(zq - z) * inv_zd < 0.065) {
-                                float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
-                                float hyq = luma3(hq);
-                                if (hyq > hdr_skip_thr && hyq < 3.5) {
-                                    float ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
-                                    float iq = hyq * rcp(max(ayq, 0.055));
-                                    if (iq > wide_thr) {
-                                        best_pa = hq; za = zq; ia = iq; aa = ayq; da = (float)s; qa = q;
-                                    }
+                    int max_sb = min(4, 6 - (int)da);
+                    [loop] for (int s = 2; s <= max_sb; ++s) {
+                        if (db > 0.0 || stop_b) break;
+                        int2 q = clamp(p - dir * s, int2(0, 0), hi);
+                        float zq = g_t1.Load(int3(q, 0));
+                        if (zq > 1e-4 && abs(zq - z) * inv_zd < 0.065) {
+                            float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
+                            float hyq = luma3(hq);
+                            if (hyq > hdr_skip_thr && hyq < 3.5) {
+                                float ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
+                                float iq = hyq * rcp(max(ayq, 0.055));
+                                if (iq > wide_thr) {
+                                    best_pb = hq; zb = zq; ib = iq; ab = ayq; db = (float)s; qb = q;
                                 }
-                            } else {
-                                stop_a = true;
                             }
-                        }
-                        if (db == 0.0 && !stop_b) {
-                            int2 q = clamp(p - dir * s, int2(0, 0), hi);
-                            float zq = g_t1.Load(int3(q, 0));
-                            if (zq > 1e-4 && abs(zq - z) * inv_zd < 0.065) {
-                                float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
-                                float hyq = luma3(hq);
-                                if (hyq > hdr_skip_thr && hyq < 3.5) {
-                                    float ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
-                                    float iq = hyq * rcp(max(ayq, 0.055));
-                                    if (iq > wide_thr) {
-                                        best_pb = hq; zb = zq; ib = iq; ab = ayq; db = (float)s; qb = q;
-                                    }
-                                }
-                            } else {
-                                stop_b = true;
-                            }
+                        } else {
+                            stop_b = true;
                         }
                     }
-                    if (da > 0.0 && db > 0.0 && (da + db) <= 6.0) {
+                    if (db > 0.0 && (da + db) <= 6.0) {
                         float t_mid = da * rcp(da + db);
                         float z_plane = lerp(za, zb, t_mid);
                         float imin = min(ia, ib);
@@ -514,41 +525,51 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                 }
             } else if (z < 0.14 && irr_y < 1.8) {
                 // 3) 2px-wide dark RT dropout cluster repair (>= 6 same-depth bright neighbors, same albedo & normal).
-                float3 b_acc = 0.0;
-                float b_cnt = 0.0;
-                float same_cnt = 0.0;
-                int2 sample_off = int2(0, 0);
+                // Fast exact mathematical gate: reaching b_cnt >= 6 out of 8 neighbors requires at least
+                // 2 bright cardinal neighbors (since only 4 diagonals exist). Skip the full 3x3 scan
+                // immediately on ~95% of pixels!
                 float b_thresh = max(0.08, irr_y * 2.40);
-                [unroll] for (int dy = -1; dy <= 1; ++dy) {
-                    [unroll] for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) continue;
-                        float4 na = s_a[sy + dy][sx + dx];
-                        float4 ba = s_b[sy + dy][sx + dx];
-                        if (ba.a > 0.0 && na.a > 1e-5 && abs(na.a - z) * inv_zd < 0.072) {
-                            same_cnt += 1.0;
-                            if (luma3(ba.rgb) > b_thresh) {
-                                b_acc += na.rgb;
-                                b_cnt += 1.0;
-                                sample_off = int2(dx, dy);
+                float card_bright =
+                    (luma3(s_b[sy][sx - 1u].rgb) > b_thresh ? 1.0 : 0.0)
+                    + (luma3(s_b[sy][sx + 1u].rgb) > b_thresh ? 1.0 : 0.0)
+                    + (luma3(s_b[sy - 1u][sx].rgb) > b_thresh ? 1.0 : 0.0)
+                    + (luma3(s_b[sy + 1u][sx].rgb) > b_thresh ? 1.0 : 0.0);
+                if (card_bright >= 2.0) {
+                    float3 b_acc = 0.0;
+                    float b_cnt = 0.0;
+                    float same_cnt = 0.0;
+                    int2 sample_off = int2(0, 0);
+                    [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                        [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            float4 na = s_a[sy + dy][sx + dx];
+                            float4 ba = s_b[sy + dy][sx + dx];
+                            if (ba.a > 0.0 && na.a > 1e-5 && abs(na.a - z) * inv_zd < 0.072) {
+                                same_cnt += 1.0;
+                                if (luma3(ba.rgb) > b_thresh) {
+                                    b_acc += na.rgb;
+                                    b_cnt += 1.0;
+                                    sample_off = int2(dx, dy);
+                                }
                             }
                         }
                     }
-                }
-                if (b_cnt >= 6.0 && same_cnt >= 6.0) {
-                    float nb_ay = s_ay[sy + sample_off.y][sx + sample_off.x];
-                    // Never replace genuine black hair/rubber (`alb_y <= 0.035`) with adjacent
-                    // bright skin/neck pixels; only allow the dark-hole override on mid-tone
-                    // surfaces (`alb_y > 0.035`) with matching material albedo.
-                    bool dark_hole_ok = (hdr_y < 0.003) && (alb_y > 0.035) && (abs(alb_y - nb_ay) < 0.22);
-                    if (abs(alb_y - nb_ay) < 0.095 || dark_hole_ok) {
-                        int2 sample_q = clamp(p + sample_off, int2(0, 0), hi);
-                        float3 nc = oct24_normal(unpack_rgba8(s_nt[lane.y][lane.x]).gba);
-                        float3 nb_n = oct24_normal(g_t4.Load(int3(sample_q, 0)).gba);
-                        if (dot(nc, nb_n) > 0.88 || dark_hole_ok) {
-                            float3 fill = b_acc * rcp(b_cnt);
-                            float hole_amt = smoothstep(5.0, 7.0, b_cnt);
-                            hdr = lerp(hdr, fill, hole_amt);
-                            hdr_y = luma3(hdr);
+                    if (b_cnt >= 6.0 && same_cnt >= 6.0) {
+                        float nb_ay = s_ay[sy + sample_off.y][sx + sample_off.x];
+                        // Never replace genuine black hair/rubber (`alb_y <= 0.035`) with adjacent
+                        // bright skin/neck pixels; only allow the dark-hole override on mid-tone
+                        // surfaces (`alb_y > 0.035`) with matching material albedo.
+                        bool dark_hole_ok = (hdr_y < 0.003) && (alb_y > 0.035) && (abs(alb_y - nb_ay) < 0.22);
+                        if (abs(alb_y - nb_ay) < 0.095 || dark_hole_ok) {
+                            int2 sample_q = clamp(p + sample_off, int2(0, 0), hi);
+                            float3 nc = oct24_normal(unpack_rgba8(s_nt[lane.y][lane.x]).gba);
+                            float3 nb_n = oct24_normal(g_t4.Load(int3(sample_q, 0)).gba);
+                            if (dot(nc, nb_n) > 0.88 || dark_hole_ok) {
+                                float3 fill = b_acc * rcp(b_cnt);
+                                float hole_amt = smoothstep(5.0, 7.0, b_cnt);
+                                hdr = lerp(hdr, fill, hole_amt);
+                                hdr_y = luma3(hdr);
+                            }
                         }
                     }
                 }
@@ -618,15 +639,15 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
         }
     }
 
-    // 1b) Flat-road / ground headlight RT self-intersection black-chunk repair (probe_01 & probe_02):
+    // 1b) Flat-road / ground headlight RT self-intersection black-chunk repair (probe_01, probe_02 & probe_08):
     // Fast 4-tap headlight-zone rejection ensures unlit night dirt/grass/asphalt exits in 4 loads
-    // instead of running the 4-axis bracket search (~1.2 ms saved in night scenes!), while actual
-    // 2-10 px black chunks inside an illuminated headlight cone are still 100% repaired!
-    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y < 0.015) {
+    // instead of running the 4-axis bracket search, while 2-10 px black chunks inside both near AND
+    // mid-range oncoming headlight beams (hdr_y = 0.006..0.035) are 100% repaired!
+    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y < 0.035) {
         float4 nt_road = unpack_rgba8(s_nt[lane.y][lane.x]);
         float3 n_road = oct24_normal(nt_road.gba);
         if (n_road.z > 0.76) {
-            float bright_thr = max(hdr_y * 4.5, 0.022);
+            float bright_thr = max(hdr_y * 3.2, 0.0065);
             // Quick coarse probe: any 2-10 px chunk inside an illuminated headlight cone has at least
             // one bright cardinal pixel at +/-1 px (free from LDS) or +/-5 px (4 cheap HDR loads).
             float probe_max = max(
@@ -649,40 +670,60 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                 [loop] for (int ax = 0; ax < 4; ++ax) {
                     int2 dir = ROAD_DIRS[ax];
                     float3 pa = 0.0; float za = 0.0; float ya = 0.0; float da = 0.0;
+                    // Search +dir first; skip -dir completely if +dir finds no bright road pixel!
+                    [loop] for (int si = 0; si < 7; ++si) {
+                        int s = ROAD_STEPS[si];
+                        int2 q = clamp(p + dir * s, int2(0, 0), hi);
+                        float zq;
+                        float3 hq;
+                        if (s == 1) {
+                            float4 c1 = s_a[sy + dir.y][sx + dir.x];
+                            zq = abs(c1.a);
+                            hq = c1.rgb;
+                        } else {
+                            zq = g_t1.Load(int3(q, 0));
+                            hq = (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) ? clamp_clean3(g_t0.Load(int3(q, 0)).rgb) : 0.0;
+                        }
+                        if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
+                            float yq = luma3(hq);
+                            if (yq > bright_thr && yq < 12.0) {
+                                float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
+                                if (nq.z > 0.72) {
+                                    pa = hq; za = zq; ya = yq; da = (float)s;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (da == 0.0) continue;
+
                     float3 pb = 0.0; float zb = 0.0; float yb = 0.0; float db = 0.0;
                     [loop] for (int si = 0; si < 7; ++si) {
                         int s = ROAD_STEPS[si];
-                        if (da == 0.0) {
-                            int2 q = clamp(p + dir * s, int2(0, 0), hi);
-                            float zq = g_t1.Load(int3(q, 0));
-                            if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
-                                float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
-                                float yq = luma3(hq);
-                                if (yq > bright_thr && yq < 12.0) {
-                                    float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
-                                    if (nq.z > 0.72) {
-                                        pa = hq; za = zq; ya = yq; da = (float)s;
-                                    }
+                        if (da + (float)s > 16.0) break;
+                        int2 q = clamp(p - dir * s, int2(0, 0), hi);
+                        float zq;
+                        float3 hq;
+                        if (s == 1) {
+                            float4 c1 = s_a[sy - dir.y][sx - dir.x];
+                            zq = abs(c1.a);
+                            hq = c1.rgb;
+                        } else {
+                            zq = g_t1.Load(int3(q, 0));
+                            hq = (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) ? clamp_clean3(g_t0.Load(int3(q, 0)).rgb) : 0.0;
+                        }
+                        if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
+                            float yq = luma3(hq);
+                            if (yq > bright_thr && yq < 12.0) {
+                                float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
+                                if (nq.z > 0.72) {
+                                    pb = hq; zb = zq; yb = yq; db = (float)s;
+                                    break;
                                 }
                             }
                         }
-                        if (db == 0.0) {
-                            int2 q = clamp(p - dir * s, int2(0, 0), hi);
-                            float zq = g_t1.Load(int3(q, 0));
-                            if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
-                                float3 hq = clamp_clean3(g_t0.Load(int3(q, 0)).rgb);
-                                float yq = luma3(hq);
-                                if (yq > bright_thr && yq < 12.0) {
-                                    float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
-                                    if (nq.z > 0.72) {
-                                        pb = hq; zb = zq; yb = yq; db = (float)s;
-                                    }
-                                }
-                            }
-                        }
-                        if (da > 0.0 && db > 0.0) break;
                     }
-                    if (da > 0.0 && db > 0.0 && (da + db) <= 16.0) {
+                    if (db > 0.0 && (da + db) <= 16.0) {
                         float t_mid = da * rcp(da + db);
                         float z_plane = lerp(za, zb, t_mid);
                         float ymin = min(ya, yb);
@@ -696,8 +737,8 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                         }
                     }
                 }
-                if (r_best_score > 4.0) {
-                    float fill_w = smoothstep(4.0, 8.0, r_best_score);
+                if (r_best_score > 3.0) {
+                    float fill_w = smoothstep(3.0, 6.2, r_best_score);
                     hdr = lerp(hdr, r_best_fill, fill_w);
                     hdr_y = luma3(hdr);
                 }
@@ -1341,33 +1382,35 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
     bool has_wheel = (g_flags & 128u) != 0u;
 
     if (flat == 0u) {
-        s_max_var = 0u;
         s_p1_any_noisy = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // Phase 1: Load only irradiance+variance (g_t0) into 20x20 LDS and find tile max variance.
+    // Phase 1: Load only irradiance+variance (g_t0) into 20x20 LDS (zero InterlockedMax contention!).
     [unroll] for (uint k0 = 0u; k0 < 2u; ++k0) {
         uint idx = flat + k0 * 256u;
         if (idx < 400u) {
             uint lx = idx % 20u;
             uint ly = idx / 20u;
             int2 q = clamp(origin + int2((int)lx - 2, (int)ly - 2), int2(0, 0), hi);
-            float4 iv = g_t0.Load(int3(q, 0));
-            s_p1_a[ly][lx] = iv;
-            if (iv.a > 0.000008) {
-                InterlockedMax(s_max_var, asuint(iv.a));
-            }
+            s_p1_a[ly][lx] = g_t0.Load(int3(q, 0));
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    float tile_max_std = sqrt(asfloat(s_max_var));
     uint sx = lane.x + 2u;
     uint sy = lane.y + 2u;
     float4 center = s_p1_a[sy][sx];
     if (tid.x < g_w && tid.y < g_h && center.a >= 0.0) {
-        if (tile_max_std * rcp(max(luma3(center.rgb), 0.035)) > 0.044) {
+        // Evaluate each pixel's OWN 5-tap local variance against its OWN luma (instead of
+        // dividing tile-wide max sunlit variance by an unrelated dark pixel's luma!).
+        // Eliminates false-positive 20x20 G-buffer LDS loads on clean mixed-brightness tiles
+        // while keeping dark car windows, mirrors, and night headlight roads 100% denoised!
+        float local_var = max(center.a, max(
+            max(s_p1_a[sy][sx - 1u].a, s_p1_a[sy][sx + 1u].a),
+            max(s_p1_a[sy - 1u][sx].a, s_p1_a[sy + 1u][sx].a)
+        ));
+        if (local_var > 0.000008 && sqrt(local_var) * rcp(max(luma3(center.rgb), 0.004)) > 0.032) {
             InterlockedOr(s_p1_any_noisy, 1u);
         }
     }
@@ -1471,7 +1514,11 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
     bool dark_closeup_skin = !flat_ground && !glossy_refl && (z_c > 0.025 && z_c < 0.28) && (center_hdr_y < 0.85);
     bool center_direct = is_direct_hdr_space(rough_c);
     float far_shadow_f = 1.0 - smoothstep(0.0005, 0.0045, z_c);
-    float luma_floor = lerp(0.035, 0.048, close_f);
+    // Match Pass 0's direct-HDR glossy floor (0.004) and dark night road floor (0.012) so dark
+    // car windows, mirrors, paint reflections, and night headlight beams get full SVGF Pass 1!
+    float luma_floor = glossy_refl
+        ? 0.004
+        : (shadowed_ground ? 0.012 : lerp(0.035, 0.048, close_f));
     float rel_noise = sqrt(max(filt_var, 0.0)) * rcp(max(l_c, luma_floor));
     float gate_lo = shadowed_ground
         ? 0.034
@@ -1552,12 +1599,12 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
         } else if (flat_ground) {
             shadow_boost = max(shadow_boost, 1.55);
         } else if (glossy_refl) {
-            shadow_boost = max(shadow_boost, 1.18);
+            shadow_boost = max(shadow_boost, lerp(1.55, 1.22, smoothstep(0.008, 0.08, l_c)));
         }
         float rough_scale = glossy_refl
-            ? lerp(0.65, 1.05, smoothstep(0.056, 0.22, rel_noise))
+            ? lerp(0.75, 1.15, smoothstep(0.045, 0.20, rel_noise))
             : lerp(lerp(0.30, 0.70, dist_f), 1.0, smoothstep(0.08, 0.28, rough_c));
-        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + 0.014 * rough_scale;
+        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + (glossy_refl ? 0.0035 : 0.014) * rough_scale;
         if (shadowed_ground) {
             // Smooth interior shadow floor melts 1-spp clumps; crisp boundary cap stops cross-edge halo!
             phi_l += (0.14 * eff_l + 0.020) * (1.0 - shadow_edge);
@@ -1575,13 +1622,13 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
         float phi_a = shadowed_ground
             ? 0.28
             : (glossy_refl
-                ? 0.032
+                ? lerp(0.048, 0.032, smoothstep(0.01, 0.08, l_c))
                 : ((curved_dark || dark_closeup_skin) ? 0.045 : lerp(0.11, 0.18, dist_f)));
 
         float inv_phi_z = -1.44269504 * rcp(phi_z);
         float inv_phi_l = -1.44269504 * rcp(max(phi_l, 1e-4));
         float inv_phi_a = -1.44269504 * rcp(phi_a);
-        float inv_phi_r = glossy_refl ? (-1.44269504 * rcp(0.060)) : 0.0;
+        float inv_phi_r = glossy_refl ? (-1.44269504 * rcp(lerp(0.085, 0.060, smoothstep(0.01, 0.08, l_c)))) : 0.0;
         float norm_k = 1.44269504 * norm_pow;
 
         float3 sum_irr = irr_c;

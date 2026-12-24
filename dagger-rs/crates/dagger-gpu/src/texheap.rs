@@ -347,9 +347,9 @@ pub(crate) fn compaction_wanted_tight(heaps: u64, taken: u64, block: u64, card_o
         return false;
     }
     if card_over {
-        free >= block * 2 && free * 6 >= heaps
+        free >= block * 2 && free * 8 >= heaps
     } else {
-        free >= block * 3 && free * 5 >= heaps
+        free >= block * 3 && free * 6 >= heaps
     }
 }
 
@@ -548,13 +548,13 @@ mod tests {
         // Before cardmem::look() runs (`figures == None`), an 8 GB adapter still picks compact 24 MiB blocks.
         assert_eq!(select_block_size_for_card(None, None, 8 << 30), BLOCK_COMPACT);
         assert_eq!(select_block_size_for_card(None, None, 12 << 30), BLOCK);
-        // Tight compaction requires >= 3 blocks AND >= 20% stranded space under target,
-        // or >= 2 blocks AND >= 16.7% stranded space when past target.
+        // Tight compaction requires >= 3 blocks AND >= 16.7% stranded space under target,
+        // or >= 2 blocks AND >= 12.5% stranded space when past target.
         const B: u64 = BLOCK_COMPACT;
-        assert!(!compaction_wanted_tight(30 * B, 25 * B, B, false));
-        assert!(compaction_wanted_tight(30 * B, 24 * B, B, false));
-        assert!(compaction_wanted_tight(30 * B, 25 * B, B, true));
-        assert!(!compaction_wanted_tight(30 * B, 26 * B, B, true));
+        assert!(!compaction_wanted_tight(30 * B, 26 * B, B, false));
+        assert!(compaction_wanted_tight(30 * B, 25 * B, B, false));
+        assert!(compaction_wanted_tight(32 * B, 28 * B, B, true));
+        assert!(!compaction_wanted_tight(32 * B, 29 * B, B, true));
         assert!(!compaction_wanted_tight(30 * B, 29 * B, B, true));
     }
 }

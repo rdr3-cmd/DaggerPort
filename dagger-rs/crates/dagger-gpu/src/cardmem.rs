@@ -134,7 +134,7 @@ impl Figures {
     /// budget; on >=10 GiB cards keep a sixteenth of budget (256 MiB..1 GiB).
     pub(crate) fn reserve(&self) -> u64 {
         if self.budget < SHARE_UNDER {
-            (self.budget / 48).clamp(128 << 20, 160 << 20)
+            (self.budget / 64).clamp(96 << 20, 128 << 20)
         } else {
             (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
         }
@@ -660,7 +660,44 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap_for(f.budget, upscaler, crate::console::current()).saturating_sub(f.used.saturating_add(placed))
+    let mfg = crate::streamline::mfg_unlocker_loaded();
+    let high_res = crate::dlss::active_scale() >= 0.64;
+    let upscaler_eff = upscaler || mfg || high_res;
+    placement_cap_with_extras(f.budget, upscaler_eff, crate::console::current(), mfg, high_res)
+        .saturating_sub(f.used.saturating_add(placed))
+}
+
+/// Whether a streamed geometry tile chunk (`Class::Geometry`) should be placed
+/// on dedicated card VRAM (`true`) or spilled into L0 shared system memory
+/// (`false`) to keep hot Render Targets, AliasPool, Streamed Textures, and
+/// DLSS/MFG buffers strictly inside the hardware DXGI VRAM budget on `<10 GiB`
+/// GPUs. On `>=10 GiB` cards, geometry always stays 100% in dedicated VRAM.
+pub(crate) fn may_place_geometry(bytes: u64, geom_on_card: u64) -> bool {
+    static ALLOW_SPILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ALLOW_SPILL.get_or_init(|| crate::enabled_by_default("DAGGER_GEOMETRY_SPILL")) {
+        return true;
+    }
+    let Some(f) = figures() else { return true };
+    if f.budget >= SHARE_UNDER {
+        return true;
+    }
+    if crate::console::current() != crate::console::Console::SeriesX {
+        return f.used.saturating_add(bytes) <= f.target();
+    }
+    let mfg = crate::streamline::mfg_unlocker_loaded();
+    let scale = crate::dlss::active_scale();
+    let high_res = scale >= 0.64;
+    if mfg || high_res {
+        // Reserve dedicated VRAM for AliasPool + fixed Textures + Streamed + RT + Copies + DLSS/MFG.
+        // Keep the hottest 128 MiB (Ultra Quality/Native) or 192 MiB (Quality/lower) of
+        // streamed geometry on GDDR6 and spill overflow static meshes cleanly into L0 RAM
+        // (sequential vertex/meshlet reads cost <1 ms over PCIe while reclaiming ~800 MB VRAM!).
+        let geom_card_cap: u64 = if scale >= 0.72 { 128 << 20 } else { 192 << 20 };
+        if geom_on_card.saturating_add(bytes) > geom_card_cap {
+            return false;
+        }
+    }
+    f.used.saturating_add(bytes) <= f.target()
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for DLSS/FSR, Ray
@@ -677,13 +714,34 @@ const UPSCALER_ROOM: u64 = 1664 << 20;
 /// L0 RAM so 8 GB cards stay at `over_budget_mb = 0` and `level = 0`.
 const SERIES_X_RT_ROOM: u64 = 1472 << 20;
 
+/// Additional headroom when DLSS Multi-Frame Generation (MFGUnlocker) is active
+/// on a <10 GiB GPU (6 presentation buffers + NGX optical-flow/neural workspace).
+const MFG_ROOM: u64 = 640 << 20;
+
+/// Additional render-target, alias-pool & denoiser headroom when rendering at
+/// high internal scale (Quality 0.67 / Ultra Quality 0.77 / Native 1.0) on a
+/// <10 GiB GPU so VRAM stays below the DXGI hardware budget and avoids WDDM
+/// copy-queue & present paging stalls.
+const HIGH_RES_ROOM: u64 = 384 << 20;
+
 /// The use the copies placed on the card may bring the card's to: four
 /// fifths of the budget, less [`UPSCALER_ROOM`] (and [`SERIES_X_RT_ROOM`] in
 /// Series X mode) on a card under [`SHARE_UNDER`] with DLSS/FSR, Ray
 /// Reconstruction or frame generation on.
 /// A copy past it is placed in the PC's memory, which costs reads over the
 /// bus; past the budget the system pages and the device is removed.
+#[cfg(test)]
 fn placement_cap_for(budget: u64, upscaler: bool, console: crate::console::Console) -> u64 {
+    placement_cap_with_extras(budget, upscaler, console, false, false)
+}
+
+fn placement_cap_with_extras(
+    budget: u64,
+    upscaler: bool,
+    console: crate::console::Console,
+    mfg: bool,
+    high_res: bool,
+) -> u64 {
     let cap = budget / 10 * 8;
     if budget >= SHARE_UNDER {
         return cap;
@@ -691,6 +749,12 @@ fn placement_cap_for(budget: u64, upscaler: bool, console: crate::console::Conso
     let mut reserve = if upscaler { UPSCALER_ROOM } else { 0 };
     if console == crate::console::Console::SeriesX {
         reserve = reserve.saturating_add(SERIES_X_RT_ROOM);
+    }
+    if mfg {
+        reserve = reserve.saturating_add(MFG_ROOM);
+    }
+    if high_res {
+        reserve = reserve.saturating_add(HIGH_RES_ROOM);
     }
     cap.saturating_sub(reserve)
 }

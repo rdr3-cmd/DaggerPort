@@ -24,6 +24,7 @@ namespace Dagger.Launcher
         public bool HasDlssSr;
         public bool HasDlssRr;
         public bool HasDlssFg;
+        public bool HasMfgUnlocker;
         public bool HasFsr;
         public bool HasFsrFg;
         public bool HasXeSS;
@@ -111,6 +112,7 @@ namespace Dagger.Launcher
         public string Sharpening = "0.2";
         public string FrameGeneration = "off";
         public string FrameGenerator = "default";
+        public string MfgUnlocker = "0";
         public string FrameRate = "30";
         public string TextureDetail = "full";
         public string PedTextureQuality = "high";
@@ -459,6 +461,7 @@ namespace Dagger.Launcher
                 hw.HasDlssSr = has("dlss", "nvngx_dlss.dll");
                 hw.HasDlssRr = has("dlss", "nvngx_dlssd.dll");
                 hw.HasDlssFg = has("streamline", "sl.dlss_g.dll");
+                hw.HasMfgUnlocker = has("mfg", "MFGUnlocker.dll");
                 hw.HasFsr = has("fsr", "amd_fidelityfx_upscaler_dx12.dll");
                 hw.HasFsrFg = has("fsr", "amd_fidelityfx_framegeneration_dx12.dll");
                 hw.HasXeSS = has("xess", "libxess.dll");
@@ -696,25 +699,35 @@ namespace Dagger.Launcher
             }
 
             // Frame Generation: check ACTUAL installed DLLs (never pick DLSS FG without Streamline DLLs!).
-            if (hw.IsRtx4050 && hw.HasDlssFg && vram >= 7500)
+            if (hw.IsNvidiaRtx && hw.HasDlssFg && hw.HasMfgUnlocker && vram >= 7500)
+            {
+                r.FrameGeneration = hw.RefreshHz >= 90 ? "3x" : "2x";
+                r.FrameGenerator = "dlss";
+                r.MfgUnlocker = "1";
+            }
+            else if (hw.IsRtx4050 && hw.HasDlssFg && vram >= 7500)
             {
                 r.FrameGeneration = "2x";
                 r.FrameGenerator = "dlss";
+                r.MfgUnlocker = "0";
             }
             else if (gpuScore >= 36 && vram >= 7500 && hw.HasFsrFg)
             {
                 r.FrameGeneration = "2x";
                 r.FrameGenerator = "fsr";
+                r.MfgUnlocker = "0";
             }
             else if (hw.IsIntel && gpuScore >= 40 && vram >= 7500 && hw.HasXeSSFg)
             {
                 r.FrameGeneration = "2x";
                 r.FrameGenerator = "xess";
+                r.MfgUnlocker = "0";
             }
             else
             {
                 r.FrameGeneration = "off";
                 r.FrameGenerator = "default";
+                r.MfgUnlocker = "0";
             }
 
             // Frame rate cap: 30 raw + 2x FG = locked 60 FPS with VBlank pacing on most PCs;

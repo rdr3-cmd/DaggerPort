@@ -70,6 +70,9 @@
 /bindings.ini
 /uw-options.ini
 /ultrawide/
+/mfg/
+/RTXMFG-*
+/RTX40MFG-*
 /dagger-pso-lib*.bin
 
 # Local staging, backups, IDE/agent folders & temporary dev files

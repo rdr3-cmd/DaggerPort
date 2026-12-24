@@ -159,13 +159,13 @@ fn headroom_allows_preload_split(
 fn preload_floors_for_host(tier: u8, base_floor: u64, tight_ram: bool) -> (u64, u64) {
     if tier == TIER_DRAWN {
         // On Windows 11 16 GB PCs, OS standby file cache naturally holds
-        // `ullAvailPhys` around ~1.0-1.4 GiB even while 30-46 GiB of commit
+        // `ullAvailPhys` around ~350-1200 MiB even while 30-46 GiB of commit
         // headroom is free (Windows reclaims standby cache instantaneously).
         // Keeping the commit floor at 2 GiB protects against real OOM/paging
-        // while a 512 MiB (1 GiB on >18 GiB hosts) physical floor ensures all
-        // ~4k previously drawn world/car/damage PSOs actually preload at
-        // startup instead of skipping every entry and popping in layer-by-layer.
-        let phys_floor = if tight_ram { 512 << 20 } else { 1024 << 20 };
+        // while a 320 MiB (768 MiB on >18 GiB hosts) physical floor ensures all
+        // previously drawn world/car/damage PSOs actually preload at startup
+        // instead of skipping entries and hitching in-world.
+        let phys_floor = if tight_ram { 192 << 20 } else { 768 << 20 };
         (base_floor, phys_floor.min(base_floor))
     } else {
         (base_floor, base_floor)
@@ -2109,15 +2109,35 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
 }
 
 fn bulk_headroom_low(commit: u64, phys: u64) -> bool {
+    const HUGE_COMMIT_BYTES: u64 = 16 << 30;
+    const HIGH_COMMIT_BYTES: u64 = 8 << 30;
     const PLENTY_COMMIT_BYTES: u64 = 4 << 30;
-    let phys_low = if commit >= PLENTY_COMMIT_BYTES { 512 << 20 } else { 1024 << 20 };
+    let phys_low = if commit >= HUGE_COMMIT_BYTES {
+        160 << 20
+    } else if commit >= HIGH_COMMIT_BYTES {
+        256 << 20
+    } else if commit >= PLENTY_COMMIT_BYTES {
+        512 << 20
+    } else {
+        1024 << 20
+    };
     commit < COMMIT_LOW_BYTES || phys < phys_low
 }
 
 fn bulk_headroom_recovered(commit: u64, phys: u64) -> bool {
     const COMMIT_RESUME_BYTES: u64 = 3 << 30;
+    const HUGE_COMMIT_BYTES: u64 = 16 << 30;
+    const HIGH_COMMIT_BYTES: u64 = 8 << 30;
     const PLENTY_COMMIT_BYTES: u64 = 4 << 30;
-    let phys_resume = if commit >= PLENTY_COMMIT_BYTES { 896 << 20 } else { 1536 << 20 };
+    let phys_resume = if commit >= HUGE_COMMIT_BYTES {
+        320 << 20
+    } else if commit >= HIGH_COMMIT_BYTES {
+        512 << 20
+    } else if commit >= PLENTY_COMMIT_BYTES {
+        896 << 20
+    } else {
+        1536 << 20
+    };
     commit >= COMMIT_RESUME_BYTES && phys >= phys_resume
 }
 
@@ -2617,16 +2637,22 @@ mod tests {
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
 
-        // 16 GB Windows 11 host with standby cache (~1.25 GiB free phys, 46 GiB commit free)
+        // 16 GB Windows 11 host with standby cache (~500-1280 MiB free phys, 46 GiB commit free)
         // must still allow TIER_DRAWN preloading and full startup worker concurrency.
         let (cf, pf) = preload_floors_for_host(TIER_DRAWN, PRELOAD_DRAWN_FLOOR_BYTES, true);
-        assert!(headroom_allows_preload_split(Some((46 * GIB, 1280 << 20)), cf, pf));
-        assert!(!headroom_allows_preload_split(Some((46 * GIB, 400 << 20)), cf, pf));
+        assert!(headroom_allows_preload_split(Some((46 * GIB, 256 << 20)), cf, pf));
+        assert!(!headroom_allows_preload_split(Some((46 * GIB, 128 << 20)), cf, pf));
         assert!(!headroom_allows_preload_split(Some((1500 << 20, 4 * GIB)), cf, pf));
-        assert!(!bulk_headroom_low(46 * GIB, 1280 << 20));
-        assert!(bulk_headroom_low(46 * GIB, 400 << 20));
+        assert!(!bulk_headroom_low(46 * GIB, 234 << 20));
+        assert!(bulk_headroom_low(46 * GIB, 128 << 20));
+        assert!(bulk_headroom_low(10 * GIB, 200 << 20));
+        assert!(bulk_headroom_low(5 * GIB, 400 << 20));
         assert!(bulk_headroom_low(1500 << 20, 4 * GIB));
-        assert!(bulk_headroom_recovered(46 * GIB, 900 << 20));
-        assert!(!bulk_headroom_recovered(46 * GIB, 700 << 20));
+        assert!(bulk_headroom_recovered(46 * GIB, 384 << 20));
+        assert!(!bulk_headroom_recovered(46 * GIB, 256 << 20));
+        assert!(bulk_headroom_recovered(10 * GIB, 520 << 20));
+        assert!(!bulk_headroom_recovered(10 * GIB, 400 << 20));
+        assert!(bulk_headroom_recovered(5 * GIB, 900 << 20));
+        assert!(!bulk_headroom_recovered(5 * GIB, 700 << 20));
     }
 }

@@ -294,6 +294,12 @@ impl Host {
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Objects retired behind a graphics-queue `UpdateTileMappings` fence (e.g.
+/// `sparse::send` unmaps): must wait for BOTH the submission tag AND the
+/// graphics-queue `tiles_fence` value so a fast compute submission never
+/// destroys reserved resources or tile heaps while `UpdateTileMappings(NULL)`
+/// is still pending on the graphics queue.
+static RETIRED_TILES: Mutex<Vec<(u64, u64, Retired)>> = Mutex::new(Vec::new());
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1063,21 +1069,53 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// Drops `object` once BOTH every submission running now AND graphics-queue
+/// `tiles_fence >= tiles_val` have completed on the GPU.
+pub(crate) fn retire_after_tiles<T: 'static>(tiles_val: u64, object: T) {
+    let started = started();
+    let tiles_done = host().map_or(u64::MAX, |h| h.tiles_fence_completed());
+    if started > finished() || tiles_done < tiles_val {
+        let mut retired = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
+        let tiles_done = host().map_or(u64::MAX, |h| h.tiles_fence_completed());
+        if started > finished() || tiles_done < tiles_val {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, tiles_val, Retired(Box::new(object))));
+            return;
+        }
+    }
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    drop_retired([Retired(Box::new(object))]);
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            return;
+            Vec::new()
+        } else {
+            let (done, keep) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, _)| *at <= finished);
+            *retired = keep;
+            done
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
-        *retired = keep;
-        done
     };
-    drop_retired(done.into_iter().map(|(_, object)| object));
+    let done_tiles: Vec<Retired> = {
+        let mut retired = RETIRED_TILES.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            Vec::new()
+        } else {
+            let tiles_done = host().map_or(u64::MAX, |h| h.tiles_fence_completed());
+            let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|(at, tv, _)| *at <= finished && *tv <= tiles_done);
+            *retired = keep;
+            ready.into_iter().map(|(_, _, o)| o).collect()
+        }
+    };
+    drop_retired(done.into_iter().map(|(_, object)| object).chain(done_tiles));
 }
 
 /// Called after the submission tags for these objects have completed.
@@ -9973,12 +10011,25 @@ impl Host {
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
+        let _ = self.tiles_fence_signal();
+    }
+
+    /// Signals `tiles_fence` on the graphics queue after `UpdateTileMappings`
+    /// and returns the signalled value.
+    pub(crate) fn tiles_fence_signal(&self) -> u64 {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
         if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Relaxed);
+        value
+    }
+
+    /// The last `tiles_fence` value completed by the graphics queue.
+    pub(crate) fn tiles_fence_completed(&self) -> u64 {
+        // SAFETY: live fence owned by Host.
+        unsafe { self.tiles_fence.GetCompletedValue() }
     }
 
     /// The copy queue runs nothing sent to it from here on before the
@@ -15960,6 +16011,16 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        self.owned_title_buffer_in(size, placement, false)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn owned_title_buffer_in(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+        shared: bool,
+    ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -15978,10 +16039,19 @@ impl Host {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
-                crate::made::at("card buffer", size);
+                crate::made::at(if shared { "shared buffer" } else { "card buffer" }, size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
                 MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let heap = if shared {
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    }
+                } else {
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                };
                 device.CreateCommittedResource3(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -15994,7 +16064,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        note_buffer("unordered access", buffer, size);
+                        note_buffer(if shared { "shared" } else { "unordered access" }, buffer, size);
                     }
                 })
             }

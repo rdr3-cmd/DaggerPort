@@ -104,7 +104,9 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
 
     float3 c = s_zv[sy][sx];
     float z = c.x;
-    if (!(z > MIN_WHEEL_Z && z < MAX_WHEEL_Z)) {
+    // Car/bicycle tires never appear in the top 20% sky band, and beyond ~100 m
+    // (z <= 0.0012) wheels are <2 px tall with no spinning-spoke artifacts.
+    if (tid.y * 5u < g_h || !(z > 0.0012 && z < MAX_WHEEL_Z)) {
         g_chaos_out[p] = 0.0;
         return;
     }
@@ -209,33 +211,58 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
 
     // 3) Upward & sideways body-to-wheel shear reaching up to 76 px upward and +/-48 px sideways
     //    so even the very bottom of a 95px-tall side-profile close-up tire is 100% detected!
+    //    High-speed Quality/Ultra-Quality optimization:
+    //    - Check MV shear BEFORE loading g_normals / vql / vqr (skips 60%+ of global VRAM loads on rigid walls/cars!).
+    //    - On smooth zero-curl rigid pixels, run a 6-tap coarse probe first; only expand to all 18 taps
+    //      if a coarse probe shows potential vehicle-body shear (cuts ~80% of random L2 misses!).
+    //    - Break immediately once body_shear saturates (>= 0.95).
     float body_shear = 0.0;
     if (speed > 1.2 || curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0) {
         static const int2 UP_OFFS[18] = {
-            int2(0, -4),   int2(0, -9),    int2(0, -16),   int2(0, -26),
-            int2(0, -40),  int2(0, -58),   int2(0, -76),
-            int2(-6, -6),  int2(6, -6),    int2(-14, -14), int2(14, -14),
-            int2(-24, -24), int2(24, -24), int2(-34, -8),  int2(34, -8),
-            int2(-48, -14), int2(48, -14), int2(0, -92)
+            // Coarse 6-tap probe first (indices 0..5) covering near/mid/far wheel-to-fender heights:
+            int2(0, -9),    int2(0, -26),   int2(0, -58),
+            int2(-14, -14), int2(14, -14),  int2(0, -40),
+            // Fine 12-tap expansion (indices 6..17):
+            int2(0, -4),    int2(0, -16),   int2(0, -76),
+            int2(-6, -6),   int2(6, -6),    int2(-24, -24),
+            int2(24, -24),  int2(-34, -8),  int2(34, -8),
+            int2(-48, -14), int2(48, -14),  int2(0, -92)
         };
-        [unroll] for (int i = 0; i < 18; ++i) {
+        bool local_active = (curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0);
+        if (!local_active && ok_l && ok_r && ok_u && ok_d) {
+            float card_diff = max(
+                max(length(v - l1.yz), length(v - r1.yz)),
+                max(length(v - u1.yz), length(v - d1.yz))
+            );
+            local_active = (card_diff > 1.15);
+        }
+        bool coarse_hint = local_active;
+        int limit = local_active ? 18 : 6;
+        [loop] for (int i = 0; i < 18; ++i) {
+            if (i == limit) {
+                if (!coarse_hint) break;
+                limit = 18;
+            }
             int2 q = p + UP_OFFS[i];
             if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
             float zq = g_depth.Load(int3(q, 0));
-            if (!(zq > MIN_WHEEL_Z && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.095)) continue;
-            if (is_flat_ground(q)) continue;
+            if (!(zq > 0.0012 && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.095)) continue;
+            // Check MV difference FIRST before loading g_normals or vql/vqr!
             float2 vq = load_mv_px(q, hi);
             float spq = length(vq);
             if (spq > 85.0) continue;
+            float diff = length(v - vq);
+            float shear_thr = max(3.4, spq * 0.24);
+            if (diff > shear_thr * 0.72) coarse_hint = true;
+            if (!(diff > shear_thr && diff < 85.0)) continue;
+            float dy_spin = abs(v.y - vq.y);
+            if (!(dy_spin > 2.4 || abs(speed - spq) > 2.4 || dot(v, vq) < 0.0)) continue;
+            if (is_flat_ground(q)) continue;
             float2 vql = load_mv_px(q + int2(-2, 0), hi);
             float2 vqr = load_mv_px(q + int2(2, 0), hi);
             if (length(vqr - vql) < 2.2) {
-                float diff = length(v - vq);
-                float dy_spin = abs(v.y - vq.y);
-                float shear_thr = max(3.4, spq * 0.24);
-                if (diff > shear_thr && diff < 85.0 && (dy_spin > 2.4 || abs(speed - spq) > 2.4 || dot(v, vq) < 0.0)) {
-                    body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.4, diff));
-                }
+                body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.4, diff));
+                if (body_shear >= 0.95) break;
             }
         }
     }

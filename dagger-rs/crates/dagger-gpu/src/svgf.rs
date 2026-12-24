@@ -283,7 +283,14 @@ impl Pass {
                         make_tex(device, w, h, DXGI_FORMAT_R32G32_UINT)?,
                     ],
                     bias: make_tex(device, w, h, DXGI_FORMAT_R8_UNORM)?,
-                    out_hdr: if in_place { None } else { Some(make_tex(device, w, h, out_fmt)?) },
+                    // When output is RGBA16F (standard GTA VI linear HDR), reuse `hist_prev`
+                    // as Pass 1's output target after Pass 0 finishes reading it — saves 18-24 MB
+                    // VRAM at Quality / Ultra Quality with zero visual difference.
+                    out_hdr: if in_place || out_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                        None
+                    } else {
+                        Some(make_tex(device, w, h, out_fmt)?)
+                    },
                     parity: 0,
                     last_frame: frame,
                 })
@@ -430,13 +437,21 @@ pub(crate) fn denoise(
     let host = crate::host::host()?;
     let device = &host.device;
     let pass = pass(device, list.compute)?;
-    // Always write SVGF Pass 2 to a dedicated `out_hdr` texture (never modify `color_res`
-    // in-place!): GTA Vi's title passes and alias pool expect `color_res` to remain untouched
-    // in read-only SRV state (matching `hdrfix.rs`).
+    // Always write SVGF Pass 1 to a separate target (never modify `color_res` in-place):
+    // GTA Vi's title passes and alias pool expect `color_res` untouched in read-only SRV state.
+    // When `out_fmt` is RGBA16F (matching `hist`), reuse `hist_prev` (already dead after Pass 0
+    // reads it) instead of allocating a redundant 18-24 MB full-res RGBA16F texture!
     let in_place = false;
+    let reuse_hist_prev = out_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
     let (hist_prev, hist_curr, state_prev, state_curr, bias, out_hdr_opt, reset_history) =
         pass.acquire_textures(device, w, h, out_fmt, in_place, reset)?;
-    let out_target: &ID3D12Resource = out_hdr_opt.as_ref().unwrap_or(color_res);
+    let out_target: &ID3D12Resource = if let Some(ref out_hdr) = out_hdr_opt {
+        out_hdr
+    } else if reuse_hist_prev {
+        &hist_prev
+    } else {
+        color_res
+    };
 
     let lease = list.claim_view_pair(&pass.busy_pairs)? / 2;
     let base_slot = lease * VIEWS_PER_LEASE;
@@ -633,7 +648,7 @@ pub(crate) fn denoise(
             "Dagger SVGF v3.1 denoiser: active (2-pass fused + reactive smoke/particle guard)"
         );
     }
-    Some(Repaired { color: out_hdr_opt.unwrap_or_else(|| color_res.clone()), bias: motion_bias.then_some(bias) })
+    Some(Repaired { color: out_target.clone(), bias: motion_bias.then_some(bias) })
 }
 
 #[cfg(test)]

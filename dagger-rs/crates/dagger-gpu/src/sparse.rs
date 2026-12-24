@@ -141,6 +141,7 @@ struct Chunk {
     users: u32,
     tiles: crate::heaps::Tiles,
     mapped: bool,
+    on_card: bool,
     idle_at: Option<u64>,
 }
 
@@ -193,6 +194,7 @@ static TIER: AtomicI32 = AtomicI32::new(-1);
 static BUFFERS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static RESERVED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static HELD: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+static HELD_GEOM_CARD: AtomicU64 = AtomicU64::new(0);
 static MAPPED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static WHOLE: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
@@ -322,11 +324,22 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let want_kind = if self.class == Class::Geometry
+                && !crate::cardmem::may_place_geometry(self.chunk, HELD_GEOM_CARD.load(Ordering::Relaxed))
+            {
+                crate::heaps::Kind::Shared
+            } else {
+                crate::heaps::Kind::Card
+            };
+            let on_card = want_kind != crate::heaps::Kind::Shared;
+            match crate::heaps::tiles(&host.device, want_kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, on_card, idle_at: None });
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
+                    if self.class == Class::Geometry && on_card {
+                        HELD_GEOM_CARD.fetch_add(self.chunk, Ordering::Relaxed);
+                    }
                 }
                 None => {
                     if c > first {
@@ -361,9 +374,18 @@ impl Drop for Sparse {
             let mut r = registry();
             let Some(entry) = r.buffers.get_mut(&self.id) else { return };
             let before = entry.chunks.len() as u64;
-            entry.chunks.retain(|_, k| k.mapped);
+            let mut freed_card = 0u64;
+            entry.chunks.retain(|_, k| {
+                if !k.mapped && self.class == Class::Geometry && k.on_card {
+                    freed_card += 1;
+                }
+                k.mapped
+            });
             let freed = before - entry.chunks.len() as u64;
             HELD[self.class as usize].fetch_sub(freed * self.chunk, Ordering::Relaxed);
+            if freed_card > 0 {
+                HELD_GEOM_CARD.fetch_sub(freed_card * self.chunk, Ordering::Relaxed);
+            }
             if entry.chunks.is_empty() {
                 RESERVED[self.class as usize].fetch_sub(self.width, Ordering::Relaxed);
                 BUFFERS[self.class as usize].fetch_sub(1, Ordering::Relaxed);
@@ -415,9 +437,12 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
                 OLDEST_IDLE_US.store(front_at, Ordering::Release);
             }
         } else {
-            entry.chunks.remove(&c);
+            let removed_card = entry.chunks.remove(&c).is_some_and(|k| k.on_card);
             to_map.remove(&(id, c));
             HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
+            if entry.class == Class::Geometry && removed_card {
+                HELD_GEOM_CARD.fetch_sub(entry.chunk, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -512,6 +537,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            if e.class == Class::Geometry && k.on_card {
+                HELD_GEOM_CARD.fetch_sub(e.chunk, Ordering::Relaxed);
+            }
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -523,6 +551,9 @@ pub(crate) fn send(host: &crate::host::Host) {
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                if e.class == Class::Geometry && k.on_card {
+                    HELD_GEOM_CARD.fetch_sub(e.chunk, Ordering::Relaxed);
+                }
             }
             RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
@@ -543,12 +574,17 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry || unmapping_geometry {
-        host.geometry_tiles_sent();
-    }
-    // The buffers before their pieces: no buffer left maps a piece given back.
+    let tile_fence = if geometry || unmapping_geometry || !unmaps.is_empty() {
+        host.tiles_fence_signal()
+    } else {
+        0
+    };
+    // The buffers before their pieces: wait for BOTH the submission tag AND the
+    // graphics-queue `tiles_fence` signalled after `UpdateTileMappings(NULL)` so
+    // a fast compute flight never releases reserved resources or tile heaps while
+    // `UpdateTileMappings` is still pending on the graphics queue.
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire((ended, back));
+        crate::host::retire_after_tiles(tile_fence, (ended, back));
     }
 }
 

@@ -557,8 +557,11 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
             None
         }
     };
-    // Dropped outside the lock: the host's release of the heap.
-    release(kind, released);
+    // Dropped outside the lock on the background heap reaper so WDDM heap
+    // teardown never races or blocks the relay landing thread.
+    if let Some(h) = released {
+        retire_heaps(kind, vec![h]);
+    }
 }
 
 fn release(kind: Kind, released: Option<Heap>) {

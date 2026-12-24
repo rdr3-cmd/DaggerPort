@@ -100,11 +100,11 @@ pub fn dynamic_vibrance() -> bool {
     })
 }
 
-/// Adaptive linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`, 0 off to 2.5,
-/// default 1.0 = Natural). Lifts crushed night shadows & distant unlit geometry
-/// outside bright canopies/streetlights before the title's 3D LUT tonemapper
-/// while leaving pure black (0.0), lit midtones, daytime skies, and highlights
-/// untouched at zero extra FPS cost.
+/// Adaptive linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`, 0 off to 2.0,
+/// default 0.35 = Subtle Balance). Strictly rescues pitch-black crushed regions
+/// (`l_hdr < 0.006`, e.g. outside bright canopies under stopped-down auto-exposure)
+/// while leaving normal 2 AM moonlit skies/roads (`l_hdr >= 0.015`), pure blacks (0.0),
+/// lit midtones, and daytime scenes completely untouched at zero extra FPS cost.
 pub fn shadow_lift() -> f32 {
     static S: OnceLock<f32> = OnceLock::new();
     *S.get_or_init(|| {
@@ -114,14 +114,14 @@ pub fn shadow_lift() -> f32 {
                 if matches!(t.as_str(), "0" | "off" | "false" | "none") {
                     0.0
                 } else if matches!(t.as_str(), "default" | "natural" | "on" | "true") {
-                    1.25
+                    0.35
                 } else {
-                    t.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(1.25)
+                    t.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.35)
                 }
             }
-            Err(_) => 1.25,
+            Err(_) => 0.35,
         };
-        let v = v.clamp(0.0, 2.5);
+        let v = v.clamp(0.0, 2.0);
         if v > 0.0 {
             tracing::info!(night_lift = v, "lighting: adaptive HDR deep-shadow recovery active");
         }
@@ -416,51 +416,71 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
     }
 #if SHARPEN_HDR
     // Compare the reconstruction to this frame's linear HDR sample at a depth + motion
-    // discontinuity or reactive smoke/particle region (car fire, exhaust, cigarette smoke).
-    // Reduce correction near a sample boundary on sharp edges while keeping smoke smooth.
+    // discontinuity or reactive smoke/particle region (car fire, exhaust, volumetric fog).
+    // Uses smooth 2x2 bilinear sampling on translucent smoke/fog (`smoke_t > 0`) instead of
+    // blocky nearest-neighbor 720p texels so volumetric fog, dust, and headlight cones stay silky!
     [branch] if ((g_flags & 2u) != 0u) {
         float2 size = float2(g_render_width, g_render_height);
         float2 loc = (float2(pos) + 0.5) * (size * rcp(float2(g_width, g_height))) - g_jitter;
-        int2 q = clamp(int2(floor(loc)), int2(0,0), int2(g_render_width,g_render_height) - 1);
-        float guard = g_motion.Load(int3(q, 0));
-        [branch] if (guard > 0.0) {
+        int2 r_hi = int2(g_render_width, g_render_height) - 1;
+        int2 q = clamp(int2(floor(loc)), int2(0, 0), r_hi);
+        // Bilinearly sample g_motion too so translucent fog/smoke boundaries never show 2x2 stair-step blocks.
+        float2 bf = loc - 0.5;
+        int2 b0 = int2(floor(bf));
+        float2 f = saturate(bf - float2(b0));
+        int2 p00 = clamp(b0, int2(0, 0), r_hi);
+        int2 p10 = clamp(b0 + int2(1, 0), int2(0, 0), r_hi);
+        int2 p01 = clamp(b0 + int2(0, 1), int2(0, 0), r_hi);
+        int2 p11 = clamp(b0 + int2(1, 1), int2(0, 0), r_hi);
+        float g00 = g_motion.Load(int3(p00, 0));
+        float g10 = g_motion.Load(int3(p10, 0));
+        float g01 = g_motion.Load(int3(p01, 0));
+        float g11 = g_motion.Load(int3(p11, 0));
+        float guard = lerp(lerp(g00, g10, f.x), lerp(g01, g11, f.x), f.y);
+        [branch] if (guard > 0.005) {
             if (have_work) {
                 o = from_work(w_work, work_max_lin);
                 have_work = false;
             }
-            float3 current = sanitize(g_current.Load(int3(q, 0)).rgb);
+            float smoke_t = smoothstep(0.42, 0.82, guard);
+            float3 current;
+            if (smoke_t > 0.05) {
+                // Smooth 2x2 bilinear interpolation eliminates blocky fog/smoke/headlight squares.
+                float3 c00 = sanitize(g_current.Load(int3(p00, 0)).rgb);
+                float3 c10 = sanitize(g_current.Load(int3(p10, 0)).rgb);
+                float3 c01 = sanitize(g_current.Load(int3(p01, 0)).rgb);
+                float3 c11 = sanitize(g_current.Load(int3(p11, 0)).rgb);
+                current = lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
+            } else {
+                current = sanitize(g_current.Load(int3(q, 0)).rgb);
+            }
             float2 offset = abs(loc - (float2(q) + 0.5));
             float edge_cov = 1.0 - smoothstep(0.28, 0.55, max(offset.x, offset.y));
-            // Smooth translucent smoke/particles (strong guard > 0.45) keep higher subpixel
-            // coverage so thin exhaust and cigarette smoke never look dotted when upscaled.
-            float smoke_t = smoothstep(0.42, 0.82, guard);
-            float coverage = lerp(edge_cov, 1.0, smoke_t * 0.72);
+            float coverage = lerp(edge_cov, 0.52, smoke_t);
             float peak = max(max3(current), max3(o));
             float mismatch = max3(abs(current - o)) * rcp(peak + 0.003);
-            // Preserve small texture differences and avoid turning a single pre-upscale
-            // headlight firefly into a highlight, while restoring subtle wispy grey smoke.
-            float lo_m = lerp(0.13, 0.045, smoke_t);
-            float hi_m = lerp(0.53, 0.22, smoke_t);
+            float lo_m = lerp(0.13, 0.075, smoke_t);
+            float hi_m = lerp(0.53, 0.28, smoke_t);
             float confidence = smoothstep(lo_m, hi_m, mismatch) * (1.0 - smoothstep(1.0, 3.0, peak));
             o = lerp(o, current, guard * coverage * confidence);
         }
     }
-    // Adaptive linear-HDR deep-shadow recovery: rescues unlit night surroundings
-    // (10-50m outside bright canopies/streetlights under stopped-down auto-exposure)
-    // before GTA VI's 3D LUT black-crush toe (0.003105) without washing out pure
-    // blacks (0.0) or over-brightening lit midtones, daytime scenes, or highlights.
+    // Adaptive linear-HDR deep-shadow recovery (strictly pitch-black crush only):
+    // Centered tightly at l_hdr = 0.0055 and decaying cleanly to 1.0x by l_hdr = 0.032,
+    // so moonlit 2 AM skies & open roads (l_hdr ~ 0.015..0.035) stay true midnight while
+    // stopped-down pitch-black voids outside bright canopies gently recover detail.
     [branch] if (g_shadow_lift > 0.0) {
         if (have_work) {
             o = from_work(w_work, work_max_lin);
             have_work = false;
         }
         float l_hdr = dot(o, float3(0.2126, 0.7152, 0.0722));
-        if (l_hdr > 1e-6 && l_hdr < 0.45) {
-            float floor_guard = smoothstep(0.00002, 0.00045, l_hdr);
-            float x = l_hdr * (1.0 / 0.025);
+        if (l_hdr > 1e-6 && l_hdr < 0.035) {
+            float floor_guard = smoothstep(0.00004, 0.00045, l_hdr);
+            float x = l_hdr * (1.0 / 0.0055);
             float knee = rcp(1.0 + x * sqrt(x));
-            float hi_fade = 1.0 - smoothstep(0.20, 0.45, l_hdr);
-            float gain = 1.0 + (g_shadow_lift * 2.2) * floor_guard * knee * hi_fade;
+            float hi_fade = 1.0 - smoothstep(0.014, 0.035, l_hdr);
+            float gain = 1.0 + (g_shadow_lift * 1.15) * floor_guard * knee * hi_fade;
             o *= gain;
         }
     }

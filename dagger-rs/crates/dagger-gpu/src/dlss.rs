@@ -320,6 +320,15 @@ pub(crate) fn render_ratio() -> Option<f32> {
     (ratio.is_finite() && ratio > 0.0).then_some(ratio)
 }
 
+/// Active upscaler render scale (works for DLSS, FSR, and XeSS even before
+/// the first frame's targets are sized). Used by `cardmem` to reserve extra
+/// VRAM headroom for Quality (0.67) and Ultra Quality (0.77) on <=8 GB cards.
+pub(crate) fn active_scale() -> f32 {
+    let measured = RENDER_RATIO.load(Relaxed);
+    let ratio = f32::from_bits(if measured != 0 { measured } else { ASKED_SCALE.load(Relaxed) });
+    if ratio.is_finite() && ratio > 0.0 { ratio } else { 0.5 }
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

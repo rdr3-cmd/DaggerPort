@@ -794,9 +794,12 @@ namespace Dagger.Launcher
                 string fgm = settings.Get("frame_generation", "off");
                 if (fgm == "2x" || fgm == "3x" || fgm == "4x")
                 {
+                    bool mfgOn = IsMfgUnlockerEnabled();
                     string gen = settings.Get("frame_generator", "default");
-                    string effGen = gen == "default" ? (hwInfo.IsRtx4050 && hwInfo.HasDlssFg ? "DLSS" : "FSR") : gen.ToUpperInvariant();
-                    playFgVal.Text = effGen + " " + fgm;
+                    string effGen = gen == "default"
+                        ? ((hwInfo.IsRtx4050 && hwInfo.HasDlssFg) || mfgOn ? "DLSS" : "FSR")
+                        : gen.ToUpperInvariant();
+                    playFgVal.Text = (effGen == "DLSS" && mfgOn) ? ("DLSS " + fgm + " (MFG)") : (effGen + " " + fgm);
                 }
                 else
                 {
@@ -869,9 +872,35 @@ namespace Dagger.Launcher
             Choice(up, settings, "taa", "Anti-aliasing", "Engine temporal anti-aliasing level.", "default|Default", "0|Off", "1|TAA", "2|TAA high");
 
             var fg = Section(body, "Frame generation");
-            Choice(fg, settings, "frame_generation", "In-game Frame Generation", "Adds generated frames between rendered frames (FSR is 2x; DLSS 4 / Intel Arc XeSS support up to 4x). Mutually exclusive with Lossless Scaling.",
+            Choice(fg, settings, "frame_generation", "In-game Frame Generation", "Adds generated frames between rendered frames (FSR is 2x; DLSS 4 / MFG Unlocker / Intel Arc XeSS support up to 4x). Mutually exclusive with Lossless Scaling.",
                 "default|Off (default)", "off|Off", "2x|2x", "3x|3x (DLSS / Arc)", "4x|4x (DLSS / Arc)");
-            Choice(fg, settings, "frame_generator", "Generator", "AMD FSR works on every graphics card. NVIDIA DLSS needs an RTX 40/50 card. Intel XeSS is 2x on NVIDIA/AMD.", "default|Automatic", "fsr|AMD FSR", "dlss|NVIDIA DLSS", "xess|Intel XeSS");
+            var fgGenCombo = Choice(fg, settings, "frame_generator", "Generator", "AMD FSR works on every graphics card (2x). NVIDIA DLSS supports 2x-4x on RTX 40/50, or RTX 20/30 with MFG Unlocker enabled. Intel XeSS is 2x on NVIDIA/AMD.", "default|Automatic", "fsr|AMD FSR", "dlss|NVIDIA DLSS", "xess|Intel XeSS");
+            bool mfgDefaultOn = hwInfo != null && hwInfo.IsNvidiaRtx && FindMfgUnlockerDll() != null;
+            var mfgToggle = Toggle(fg, launcher, "mfg_unlocker", "DLSS Multi-Frame Gen Unlocker (RTX 20/30/40)",
+                "Loads mfg\\MFGUnlocker.dll to unlock native NVIDIA DLSS 2x / 3x / 4x Frame Generation on RTX 20/30/40 GPUs. Automatically selects NVIDIA DLSS generator when enabled.",
+                "1", "0", mfgDefaultOn);
+            mfgToggle.Checked += delegate
+            {
+                if (updatingUi) return;
+                string g = settings.Get("frame_generator", "default").ToLowerInvariant();
+                if (g == "fsr" || g == "xess")
+                {
+                    settings.Set("frame_generator", "dlss");
+                    RefreshControls();
+                    SyncDependencies();
+                }
+            };
+            fgGenCombo.SelectionChanged += delegate
+            {
+                if (updatingUi) return;
+                string g = settings.Get("frame_generator", "default").ToLowerInvariant();
+                if ((g == "fsr" || g == "xess") && IsMfgUnlockerEnabled())
+                {
+                    launcher.Set("mfg_unlocker", "0");
+                    RefreshControls();
+                    SyncDependencies();
+                }
+            };
             Toggle(fg, launcher, "fg_guard", "FSR interpolation guard",
                 "Corrects displaced background pixels near vehicles in compatible FSR 2x frames. Applies to AMD FSR 2x only.",
                 "1", "0", true);
@@ -1137,16 +1166,20 @@ namespace Dagger.Launcher
                     SetRowState("s:upscaler_sharpener", true, null);
 
                 // In-Game Frame Generation vs Lossless Scaling
+                bool mfgDllPresent = FindMfgUnlockerDll() != null;
+                bool mfgToggleOn = IsMfgUnlockerEnabled();
                 if (lsOn)
                 {
                     SetRowState("s:frame_generation", false, "Locked: Turn off Lossless Scaling first (prevents double Frame Gen)");
                     SetRowState("s:frame_generator", false, "Locked: In-game Frame Generation is off while Lossless Scaling is active");
+                    SetRowState("l:mfg_unlocker", false, "Locked: Turn off Lossless Scaling first (prevents double Frame Gen)");
                     SetRowState("l:fg_guard", false, "Locked: Only used with in-game AMD FSR 2x");
                 }
                 else if (taauOnly)
                 {
                     SetRowState("s:frame_generation", false, "Disabled: Requires DLSS, FSR or XeSS upscaler");
                     SetRowState("s:frame_generator", false, "Disabled: In-game Frame Generation is Off");
+                    SetRowState("l:mfg_unlocker", false, "Disabled: Requires DLSS, FSR or XeSS upscaler");
                     SetRowState("l:fg_guard", false, "Disabled: In-game Frame Generation is Off");
                 }
                 else
@@ -1154,7 +1187,17 @@ namespace Dagger.Launcher
                     SetRowState("s:frame_generation", true, null);
                     SetRowState("s:frame_generator", inGameFgOn, "Disabled: Enable in-game Frame Generation first");
                     string genRaw = settings.Get("frame_generator", "default").ToLowerInvariant();
-                    string effGen = genRaw == "default" ? (hwInfo.IsRtx4050 && hwInfo.HasDlssFg ? "dlss" : "fsr") : genRaw;
+                    string effGen = genRaw == "default"
+                        ? ((hwInfo.IsRtx4050 && hwInfo.HasDlssFg) || mfgToggleOn ? "dlss" : "fsr")
+                        : genRaw;
+                    if (!hwInfo.IsNvidiaRtx)
+                        SetRowState("l:mfg_unlocker", false, "Disabled: Requires an NVIDIA RTX GPU");
+                    else if (!mfgDllPresent)
+                        SetRowState("l:mfg_unlocker", false, "Disabled: MFGUnlocker.dll not found in mfg\\ beside dagger.exe");
+                    else if (!inGameFgOn)
+                        SetRowState("l:mfg_unlocker", false, "Disabled: Enable in-game Frame Generation first");
+                    else
+                        SetRowState("l:mfg_unlocker", true, null);
                     if (!inGameFgOn)
                         SetRowState("l:fg_guard", false, "Disabled: Enable in-game Frame Generation first");
                     else if (effGen != "fsr")
@@ -1763,7 +1806,9 @@ namespace Dagger.Launcher
                     rec.Upscaler == "dlss" ? " (Preset " + rec.DlssPreset + ")" : "");
             string fgText = rec.FrameGeneration == "off"
                 ? "Off"
-                : string.Format(CultureInfo.InvariantCulture, "{0} {1} + Guard", rec.FrameGeneration, rec.FrameGenerator.ToUpperInvariant());
+                : (rec.FrameGenerator == "dlss"
+                    ? string.Format(CultureInfo.InvariantCulture, "{0} DLSS{1}", rec.FrameGeneration, rec.MfgUnlocker == "1" ? " (MFG)" : "")
+                    : string.Format(CultureInfo.InvariantCulture, "{0} {1} + Guard", rec.FrameGeneration, rec.FrameGenerator.ToUpperInvariant()));
             string resText = rec.Resolution == "native"
                 ? string.Format(CultureInfo.InvariantCulture, "Native {0}x{1}", hwInfo.ScreenW, hwInfo.ScreenH)
                 : rec.Resolution;
@@ -1820,6 +1865,7 @@ namespace Dagger.Launcher
                 settings.Set("scaling_mode", "default");
                 settings.Set("frame_generation", rec.FrameGeneration);
                 settings.Set("frame_generator", rec.FrameGenerator);
+                launcher.Set("mfg_unlocker", rec.MfgUnlocker);
                 settings.Set("frame_rate", rec.FrameRate);
                 settings.Set("desired_fps", rec.FrameRate);
                 settings.Set("sync_interval", "1");
@@ -1852,18 +1898,23 @@ namespace Dagger.Launcher
                 {
                     settings.Set("manual_mip_bias", "-0.5");
                     settings.Set("ssro_sample_count", "2");
+                    settings.Set("reflection_quality", "high");
+                    settings.Set("mirror_quality", "medium");
+                    settings.Set("volumetrics_quality", "ultra");
+                    settings.Set("volumetrics_lighting_quality", "ultra");
+                    settings.Set("volumetrics_raymarch_resolution_unclamped", "off");
+                    settings.Set("lens_flares_screen_res_div_exponent", "0");
                     settings.Set("pom_quality", "medium");
-                    settings.Set("shadow_grass_shadows", "medium");
+                    settings.Set("shadow_grass_shadows", "low");
                     settings.Set("shadow_alpha_tinted_shadows", "off");
                     settings.Set("tree_tessellation_enabled", "off");
                 }
 
-                // Restore natural PC night visibility: higher gamma = brighter shadows (17 vs
-                // default 15), remove 0.1x/0.3x night screen-edge darkening (`dark_edges = off`)
-                // and corner vignette, and enable Adaptive HDR Night Shadow Recovery (`night_lift`).
-                settings.Set("gamma", "17");
+                // Authentic balanced midnight darkness: keep title default gamma (15) & dark_edges
+                // so 2 AM stays true night, disable corner vignette, and use gentle deep-crush recovery.
+                settings.Set("gamma", "15");
                 settings.Set("vignette", "off");
-                settings.Set("dark_edges", "off");
+                settings.Set("dark_edges", "default");
                 launcher.Set("night_lift", "default");
 
                 if (rec.FrameGeneration != "off") launcher.Set("ls_enabled", "0");
@@ -2015,7 +2066,11 @@ namespace Dagger.Launcher
             var c = Section(body, "Output");
             var res = new ComboBox();
             res.Items.Add(new ComboBoxItem { Content = "Monitor native (fills the screen, ultrawide)", Tag = "native" });
-            foreach (var r in new[] { "1280x720", "1600x900", "1920x1080", "1920x1200", "2560x1440", "2560x1600", "3840x2160" }) res.Items.Add(new ComboBoxItem { Content = r, Tag = r });
+            foreach (var r in new[] { "1280x720|1280x720", "1664x936|1664x936", "1920x1080|1920x1080", "1920x1200|1920x1200 (16:10)", "2560x1080|2560x1080 (Ultrawide 21:9)", "2560x1440|2560x1440", "2560x1600|2560x1600 (16:10)", "3440x1440|3440x1440 (Ultrawide 21:9)", "3840x2160|3840x2160" })
+            {
+                var rp = r.Split('|');
+                res.Items.Add(new ComboBoxItem { Content = rp[1], Tag = rp[0] });
+            }
             Action loadRes = delegate
             {
                 updatingUi = true;
@@ -2048,10 +2103,10 @@ namespace Dagger.Launcher
             Choice(p, settings, "reflex", "NVIDIA Reflex low latency", "Off is faster here: in the city its wait costs ~2 FPS.", "default|Default", "off|Off", "on|On", "boost|Boost");
 
             var b = Section(body, "Color, brightness & vibrance");
-            Choice(b, settings, "gamma", "Brightness (gamma)", "Higher = brighter shadows, lower = darker. Game default is 15; 17-19 opens up dark night scenes cleanly on PC monitors.",
-                "default|Default (15)", "5|5 (Very dark)", "8|8", "10|10", "12|12", "15|15 (Game default)", "16|16", "17|17 (PC Recommended)", "18|18", "19|19", "20|20 (Bright)", "22|22", "25|25", "28|28", "30|30 (Max)");
-            Choice(b, launcher, "night_lift", "Night & shadow visibility (HDR)", "Adaptive linear-HDR deep-shadow recovery before tonemapping (0 FPS cost). Reveals dark roads, buildings, and trees outside bright lights at night without washing out blacks or daytime scenes.",
-                "default|Natural (Recommended)", "0.6|Subtle", "1.6|Bright Night", "2.0|Maximum", "0|Off");
+            Choice(b, settings, "gamma", "Brightness (gamma)", "Higher = brighter shadows, lower = darker. 15 (Default) preserves authentic midnight darkness.",
+                "default|Default (15 - Balanced)", "5|5 (Very dark)", "8|8", "10|10", "12|12", "15|15 (Recommended)", "16|16", "17|17", "18|18", "19|19", "20|20 (Bright)", "22|22", "25|25", "28|28", "30|30 (Max)");
+            Choice(b, launcher, "night_lift", "Night & shadow visibility (HDR)", "Subtle deep-crush recovery in linear HDR before tonemapping (0 FPS cost). Preserves true 2 AM night atmosphere while gently rescuing pitch-black voids under bright lights.",
+                "default|Balanced (Recommended)", "0.75|Medium", "1.25|Bright", "0|Off");
             Choice(b, launcher, "rtx_dynamic_vibrance", "RTX Dynamic Vibrance (NVIDIA)", "Enables NVIDIA's AI RTX Dynamic Vibrance in the driver profile for dagger.exe. Automatically bypassed when Lossless Scaling is enabled.",
                 "default|On (NVIDIA Default)", "1|On", "0|Off");
             SliderRow(b, launcher, "rtx_vibrance_intensity", "RTX Vibrance intensity (%)", "Intensity level for NVIDIA RTX Dynamic Vibrance (0-100%, default 50%).", 0, 100, 5, 50, "0");
@@ -2505,7 +2560,73 @@ namespace Dagger.Launcher
             string exeDir = Path.GetDirectoryName(Paths.Exe);
             string fsrSub = Path.Combine(exeDir, "fsr");
             if (File.Exists(Path.Combine(fsrSub, "amd_fidelityfx_loader_dx12.dll"))) return fsrSub;
+            string rootFsr = Path.Combine(Paths.Root, "fsr");
+            if (File.Exists(Path.Combine(rootFsr, "amd_fidelityfx_loader_dx12.dll"))) return rootFsr;
             return exeDir;
+        }
+
+        static string FindDlssDir()
+        {
+            string exeDir = Path.GetDirectoryName(Paths.Exe);
+            string[] candidates = new[]
+            {
+                Path.Combine(exeDir, "dlss"),
+                Path.Combine(Paths.Root, "dlss"),
+                exeDir,
+                Paths.Root
+            };
+            for (int i = 0; i < candidates.Length; i++)
+                if (File.Exists(Path.Combine(candidates[i], "nvngx_dlss.dll"))) return candidates[i];
+            return null;
+        }
+
+        static string FindXeSSDir()
+        {
+            string exeDir = Path.GetDirectoryName(Paths.Exe);
+            string[] candidates = new[]
+            {
+                Path.Combine(exeDir, "xess"),
+                Path.Combine(Paths.Root, "xess"),
+                exeDir,
+                Paths.Root
+            };
+            for (int i = 0; i < candidates.Length; i++)
+                if (File.Exists(Path.Combine(candidates[i], "libxess.dll"))) return candidates[i];
+            return null;
+        }
+
+        static string FindStreamlineDir()
+        {
+            string exeDir = Path.GetDirectoryName(Paths.Exe);
+            string slSub = Path.Combine(exeDir, "streamline");
+            if (File.Exists(Path.Combine(slSub, "sl.interposer.dll"))) return slSub;
+            string rootSl = Path.Combine(Paths.Root, "streamline");
+            if (File.Exists(Path.Combine(rootSl, "sl.interposer.dll"))) return rootSl;
+            return null;
+        }
+
+        bool IsMfgUnlockerEnabled()
+        {
+            if (hwInfo == null || !hwInfo.IsNvidiaRtx) return false;
+            if (FindMfgUnlockerDll() == null) return false;
+            string v = launcher.Get("mfg_unlocker", "default");
+            if (v == "default") return true;
+            return v == "1";
+        }
+
+        static string FindMfgUnlockerDll()
+        {
+            string exeDir = Path.GetDirectoryName(Paths.Exe);
+            string[] candidates = new[]
+            {
+                Path.Combine(exeDir, "mfg", "MFGUnlocker.dll"),
+                Path.Combine(Paths.Root, "mfg", "MFGUnlocker.dll"),
+                Path.Combine(exeDir, "MFGUnlocker.dll"),
+                Path.Combine(Paths.Root, "MFGUnlocker.dll")
+            };
+            for (int i = 0; i < candidates.Length; i++)
+                if (File.Exists(candidates[i])) return candidates[i];
+            return null;
         }
 
         string LatestReport()
@@ -2660,16 +2781,31 @@ namespace Dagger.Launcher
             CloseGameLog();
             string title = launcher.Get("title_exe", @"C:\Program Files (x86)\DaggerGame\game_scarlett_master.exe");
             string budget = launcher.Get("card_budget_mb", BudgetDefault().ToString(CultureInfo.InvariantCulture));
-            // Lossless Scaling allocates ~650-750 MB of DXGI VRAM for capture + LSFG 3.1 optical-flow buffers.
-            // On <= 9.5 GB cards, proactively reserve that headroom from --card-budget so dagger.exe sizes its
-            // streaming pool cleanly from frame 0 and never hits the WDDM PCIe spillover cliff.
-            if (lsOn && hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
+            string fgModePre = settings.Get("frame_generation", "off").ToLowerInvariant();
+            string fgGenPre = settings.Get("frame_generator", "default").ToLowerInvariant();
+            bool fgActivePre = !lsOn && (fgModePre == "2x" || fgModePre == "3x" || fgModePre == "4x");
+            bool mfgWantedPre = fgActivePre && (fgGenPre == "default" || fgGenPre == "dlss") && IsMfgUnlockerEnabled() && FindMfgUnlockerDll() != null;
+            string upModePre = settings.Get("upscaler_mode", "default").ToLowerInvariant();
+            bool highResPre = upModePre == "quality" || upModePre == "ultra quality" || upModePre == "native";
+            bool ultraResPre = upModePre == "ultra quality" || upModePre == "native";
+            // Lossless Scaling (~700 MB), DLSS MFG 2x/3x/4x (~850 MB for presentation buffers + NGX
+            // optical-flow/neural workspace), and high internal render scales (Quality/Ultra Quality/Native)
+            // allocate extra DXGI VRAM outside dagger.exe's tracked pool.
+            // On <= 9.5 GB cards, proactively reserve that headroom from --card-budget so dagger.exe sizes
+            // its streaming pool cleanly from frame 0 and never hits the WDDM PCIe spillover cliff.
+            if ((lsOn || mfgWantedPre || ultraResPre) && hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
             {
                 long bVal;
                 if (long.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture, out bVal))
                 {
-                    long lsCap = Math.Max(5400, Math.Min(bVal - 650, 6150));
-                    if (lsCap < bVal) budget = lsCap.ToString(CultureInfo.InvariantCulture);
+                    long reserve = mfgWantedPre
+                        ? (ultraResPre ? 1850 : (highResPre ? 1600 : 1400))
+                        : (lsOn ? (highResPre ? 900 : 650) : 950);
+                    long maxCap = mfgWantedPre
+                        ? (ultraResPre ? 5150 : (highResPre ? 5400 : 5500))
+                        : (lsOn ? (highResPre ? 5900 : 6150) : 5950);
+                    long fgCap = Math.Max(4800, Math.Min(bVal - reserve, maxCap));
+                    if (fgCap < bVal) budget = fgCap.ToString(CultureInfo.InvariantCulture);
                 }
             }
             string consoleProfile = launcher.Get("console_profile", "series-x");
@@ -2677,8 +2813,32 @@ namespace Dagger.Launcher
             var psi = BaseInfo("run \"" + title + "\" --execute --console " + consoleProfile + " --card-budget " + budget);
             string resolution = launcher.Get("resolution", "native");
             if (resolution == "native") { psi.EnvironmentVariables["DAGGER_ULTRAWIDE"] = "1"; psi.EnvironmentVariables.Remove("DAGGER_RESOLUTION"); }
-            else psi.EnvironmentVariables["DAGGER_RESOLUTION"] = resolution;
+            else { psi.EnvironmentVariables.Remove("DAGGER_ULTRAWIDE"); psi.EnvironmentVariables["DAGGER_RESOLUTION"] = resolution; }
             psi.EnvironmentVariables["DAGGER_FSR_PATH"] = FindFsrDir();
+            string dlssDir = FindDlssDir();
+            if (!string.IsNullOrEmpty(dlssDir))
+                psi.EnvironmentVariables["DAGGER_DLSS_PATH"] = dlssDir;
+            string xessDir = FindXeSSDir();
+            if (!string.IsNullOrEmpty(xessDir))
+                psi.EnvironmentVariables["DAGGER_XESS_PATH"] = xessDir;
+            string slDir = FindStreamlineDir();
+            if (!string.IsNullOrEmpty(slDir))
+                psi.EnvironmentVariables["DAGGER_STREAMLINE_DIR"] = slDir;
+            string fgModeLaunch = settings.Get("frame_generation", "off").ToLowerInvariant();
+            string fgGenLaunch = settings.Get("frame_generator", "default").ToLowerInvariant();
+            bool fgActiveLaunch = !lsOn && (fgModeLaunch == "2x" || fgModeLaunch == "3x" || fgModeLaunch == "4x");
+            bool mfgWanted = fgActiveLaunch && (fgGenLaunch == "default" || fgGenLaunch == "dlss") && IsMfgUnlockerEnabled();
+            string mfgDll = mfgWanted ? FindMfgUnlockerDll() : null;
+            if (!string.IsNullOrEmpty(mfgDll))
+            {
+                psi.EnvironmentVariables["DAGGER_MFG_UNLOCKER"] = mfgDll;
+                // Prevent NGX conflict: MFGUnlocker and INT8 FG cannot share a process.
+                psi.EnvironmentVariables["DAGGER_DLSS_INT8_FG"] = "0";
+            }
+            else
+            {
+                psi.EnvironmentVariables.Remove("DAGGER_MFG_UNLOCKER");
+            }
             string dlssPreset = launcher.Get("dlss_preset", "default");
             if (dlssPreset == "E" || dlssPreset == "K")
             {
@@ -2698,7 +2858,7 @@ namespace Dagger.Launcher
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_INTENSITY"] = launcher.Get("rtx_vibrance_intensity", "50");
             psi.EnvironmentVariables["DAGGER_RTX_VIBRANCE_SATURATION"] = launcher.Get("rtx_vibrance_saturation", "50");
             string nightLift = launcher.Get("night_lift", "default");
-            psi.EnvironmentVariables["DAGGER_NIGHT_LIFT"] = nightLift == "default" ? "1.25" : nightLift;
+            psi.EnvironmentVariables["DAGGER_NIGHT_LIFT"] = nightLift == "default" ? "0.35" : nightLift;
             string vib = launcher.Get("vibrance", "default");
             if (vib.StartsWith("dynamic:", StringComparison.OrdinalIgnoreCase))
             {

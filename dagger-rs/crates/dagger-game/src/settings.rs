@@ -377,6 +377,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -842,10 +843,10 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Every size the title does not list is 16:10 or 3440x1440 ultrawide,
+            // Every size the title does not list is 16:10 or 21:9 ultrawide (2560x1080 / 3440x1440),
             // inside dagger-ultrawide's range (640-7680 x 360-4320).
             if !title_lists(w, h) {
-                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440), "{w}x{h}");
+                assert!(w * 10 == h * 16 || (w, h) == (3440, 1440) || (w, h) == (2560, 1080), "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
@@ -856,6 +857,8 @@ mod tests {
         assert_eq!(ui_plane(3440, 1440), (5160, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
+        assert_eq!(output_choice("2560x1080"), Some((2560, 1080)));
+        assert!(!title_lists(2560, 1080));
         assert_eq!(output_choice("3440x1440"), Some((3440, 1440)));
         assert!(!title_lists(3440, 1440));
     }

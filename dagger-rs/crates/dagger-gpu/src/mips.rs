@@ -2229,7 +2229,8 @@ const COMPACT_OVER_TEXTURES: usize = 10;
 /// to 680 (<68% full) so half-full heaps also pack down cleanly.
 const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
-const SPARSE_OVER_MILLI: u64 = 680;
+const SPARSE_CARD_OVER_MILLI: u64 = 580;
+const SPARSE_OVER_MILLI: u64 = 720;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
 
@@ -2309,7 +2310,13 @@ fn check_compaction() {
         }
         return;
     }
-    let sparse_milli = if over_budget { SPARSE_OVER_MILLI } else { SPARSE_MILLI };
+    let sparse_milli = if over_budget {
+        SPARSE_OVER_MILLI
+    } else if card_over {
+        SPARSE_CARD_OVER_MILLI
+    } else {
+        SPARSE_MILLI
+    };
     let Some((sparse, free)) = crate::texheap::sparse(sparse_milli, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
         if !always {

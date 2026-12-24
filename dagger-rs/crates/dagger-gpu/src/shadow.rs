@@ -2482,7 +2482,9 @@ impl Shadow {
             buffer
         });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // committed buffer is. Keep GPU-owned title buffers on dedicated L1
+        // VRAM because compute shaders perform heavy random-access UAV
+        // read-modify-writes on them every frame (L0 PCIe causes ~90 ms stalls).
         let mut slab = None;
         let pooled = pooled.or_else(|| {
             let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
