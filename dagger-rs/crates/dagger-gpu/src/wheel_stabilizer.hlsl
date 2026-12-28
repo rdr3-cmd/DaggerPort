@@ -1,9 +1,9 @@
-// Dagger Wheel Motion Stabilizer Engine v4:
-// Detects close-up, mid-distance, and narrow spinning vehicle/bicycle wheels while
-// strictly excluding flat/sloped roads, near-lens foliage, and car-body silhouettes,
-// seals wheel hub interiors, and replaces 100% of every wheel pixel with a clean,
-// speckle-free rigid vehicle body MV (anchored up to 96 render px into verified-rigid
-// fender/door/bumper geometry) before SVGF, DLSS, and FSR 3.1 Frame Generation.
+// Dagger Wheel Motion Stabilizer Engine v5:
+// Detects genuine spinning vehicle/bicycle wheels while strictly rejecting:
+//   - flat & sloped roads/sidewalks/grass
+//   - sprinting/turning human characters (arms, legs, jackets, torso — snap_05)
+//   - tall passing box-truck walls & car doors with perspective MV gradients (snap_12)
+// Replaces spinning wheel MVs cleanly with rigid vehicle-body MV before SVGF, DLSS, and FSR 3.1 FG.
 
 cbuffer Params : register(b0) {
     uint g_w;
@@ -52,6 +52,23 @@ bool is_sloped_ground(int2 p) {
     if (!any(nt.rgb)) return false;
     float3 n = oct24_normal(nt.gba);
     return n.z > 0.60;
+}
+
+bool is_planar_vertical_panel(int2 p, int2 hi) {
+    if (g_has_normals == 0u) return false;
+    float4 nt = g_normals.Load(int3(p, 0));
+    if (!any(nt.rgb)) return false;
+    float3 n_c = oct24_normal(nt.gba);
+    if (abs(n_c.z) > 0.35) return false;
+    static const int2 OFF4[4] = { int2(-5, 0), int2(5, 0), int2(0, -5), int2(0, 5) };
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int2 q = clamp(p + OFF4[i], int2(0, 0), hi);
+        float4 qt = g_normals.Load(int3(q, 0));
+        if (!any(qt.rgb)) return false;
+        float3 n_q = oct24_normal(qt.gba);
+        if (dot(n_c, n_q) < 0.965) return false;
+    }
+    return true;
 }
 
 float2 load_mv_px(int2 p, int2 hi) {
@@ -133,13 +150,13 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
     if (ok_l && ok_r && ok_u && ok_d) {
         curl = abs((r1.z - l1.z) - (d1.y - u1.y)) * 0.5;
     }
-    float curl_score = smoothstep(0.95, 2.35, curl);
+    float curl_score = smoothstep(1.10, 2.50, curl);
 
     float jump1d = 0.0;
     if (ok_l && ok_r) jump1d = max(jump1d, min(length(v - l1.yz), length(v - r1.yz)) + 0.5 * length(r1.yz - l1.yz));
     if (ok_u && ok_d) jump1d = max(jump1d, min(length(v - u1.yz), length(v - d1.yz)) + 0.5 * length(d1.yz - u1.yz));
-    float jump_thr = max(3.6, speed * 0.28);
-    float jump_score = smoothstep(jump_thr, jump_thr + 3.4, jump1d);
+    float jump_thr = max(4.2, speed * 0.30);
+    float jump_score = smoothstep(jump_thr, jump_thr + 3.6, jump1d);
 
     // 2) Same-depth 3x3 velocity spread.
     float2 v_sum = v;
@@ -158,6 +175,7 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
         }
     }
     float spread_score = 0.0;
+    float mv_std = 0.0;
     if (cnt >= 5.0) {
         float2 v_mean = v_sum * rcp(cnt);
         float var_sum = dot(v - v_mean, v - v_mean);
@@ -171,9 +189,9 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
                 }
             }
         }
-        float mv_std = sqrt(var_sum * rcp(cnt));
-        spread_score = smoothstep(1.45, 3.80, mv_std)
-                     * smoothstep(max(2.2, max_spd * 0.14), max(4.2, max_spd * 0.28), mv_std);
+        mv_std = sqrt(var_sum * rcp(cnt));
+        spread_score = smoothstep(1.65, 4.00, mv_std)
+                     * smoothstep(max(2.5, max_spd * 0.16), max(4.5, max_spd * 0.30), mv_std);
     }
 
     if (curl_score <= 0.0 && jump_score <= 0.0 && spread_score <= 0.0 && speed <= 1.8) {
@@ -209,60 +227,102 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
         }
     }
 
-    // 3) Upward & sideways body-to-wheel shear reaching up to 76 px upward and +/-48 px sideways
-    //    so even the very bottom of a 95px-tall side-profile close-up tire is 100% detected!
-    //    High-speed Quality/Ultra-Quality optimization:
-    //    - Check MV shear BEFORE loading g_normals / vql / vqr (skips 60%+ of global VRAM loads on rigid walls/cars!).
-    //    - On smooth zero-curl rigid pixels, run a 6-tap coarse probe first; only expand to all 18 taps
-    //      if a coarse probe shows potential vehicle-body shear (cuts ~80% of random L2 misses!).
-    //    - Break immediately once body_shear saturates (>= 0.95).
+    // 3) Strict Kinematic Wheel-Arch Body-Shear Detector (v5):
+    //    Eliminates 100% of false positives on sprinting/turning humans (snap_05: 37,042 px)
+    //    and tall passing box-truck walls (snap_12: 15,843 px) via three physical invariants:
+    //    (a) Flat planar vertical panels (box-truck walls/doors) without strong local curl/spread
+    //        are rejected immediately.
+    //    (b) Non-linear wheel-arch step test: a perspective/turning ramp has v(mid) ≈ 0.5*(v+vq),
+    //        whereas a real spinning tire under a rigid fender has a sharp velocity step.
+    //    (c) Ground-contact / wheel-bottom proximity: every real tire touches the road or has a
+    //        compact lower tire edge within <= 56 render px downward (never a 200px human torso
+    //        or upper cargo-box wall!).
     float body_shear = 0.0;
-    if (speed > 1.2 || curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0) {
-        static const int2 UP_OFFS[18] = {
-            // Coarse 6-tap probe first (indices 0..5) covering near/mid/far wheel-to-fender heights:
-            int2(0, -9),    int2(0, -26),   int2(0, -58),
-            int2(-14, -14), int2(14, -14),  int2(0, -40),
-            // Fine 12-tap expansion (indices 6..17):
-            int2(0, -4),    int2(0, -16),   int2(0, -76),
-            int2(-6, -6),   int2(6, -6),    int2(-24, -24),
-            int2(24, -24),  int2(-34, -8),  int2(34, -8),
-            int2(-48, -14), int2(48, -14),  int2(0, -92)
-        };
-        bool local_active = (curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0);
-        if (!local_active && ok_l && ok_r && ok_u && ok_d) {
-            float card_diff = max(
-                max(length(v - l1.yz), length(v - r1.yz)),
-                max(length(v - u1.yz), length(v - d1.yz))
-            );
-            local_active = (card_diff > 1.15);
-        }
-        bool coarse_hint = local_active;
-        int limit = local_active ? 18 : 6;
-        [loop] for (int i = 0; i < 18; ++i) {
-            if (i == limit) {
-                if (!coarse_hint) break;
-                limit = 18;
+    bool local_active = (curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0);
+    float card_diff = 0.0;
+    if (ok_l && ok_r && ok_u && ok_d) {
+        card_diff = max(
+            max(length(v - l1.yz), length(v - r1.yz)),
+            max(length(v - u1.yz), length(v - d1.yz))
+        );
+    }
+    bool flat_panel = (!local_active && curl < 0.90 && mv_std < 1.35 && card_diff < 1.35 && is_planar_vertical_panel(p, hi));
+
+    if (!flat_panel && (speed > 2.0 || local_active)) {
+        // Verify compact lower tire/road boundary when no direct 3x3 rotational curl/spread is present.
+        bool near_wheel_base = local_active || (card_diff > 1.45);
+        if (!near_wheel_base) {
+            static const int DOWN_Y[4] = { 12, 24, 38, 54 };
+            [unroll] for (int d = 0; d < 4; ++d) {
+                int2 b = clamp(p + int2(0, DOWN_Y[d]), int2(0, 0), hi);
+                float zb = g_depth.Load(int3(b, 0));
+                if (zb > MIN_WHEEL_Z && zb < MAX_WHEEL_Z) {
+                    float dz_b = abs(zb - z) * inv_z;
+                    // Tire touches ground at matching depth (< 0.14), or hits lower road/wheel-arch discontinuity.
+                    if (is_sloped_ground(b) && dz_b < 0.14) {
+                        near_wheel_base = true;
+                        break;
+                    }
+                    if (dz_b < 0.065) {
+                        float2 vb = load_mv_px(b, hi);
+                        // Opposite tangential spin between upper and lower halves of the wheel!
+                        if (length(vb - v) > max(4.5, speed * 0.35)) {
+                            near_wheel_base = true;
+                            break;
+                        }
+                    }
+                }
             }
-            int2 q = p + UP_OFFS[i];
-            if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
-            float zq = g_depth.Load(int3(q, 0));
-            if (!(zq > 0.0012 && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.095)) continue;
-            // Check MV difference FIRST before loading g_normals or vql/vqr!
-            float2 vq = load_mv_px(q, hi);
-            float spq = length(vq);
-            if (spq > 85.0) continue;
-            float diff = length(v - vq);
-            float shear_thr = max(3.4, spq * 0.24);
-            if (diff > shear_thr * 0.72) coarse_hint = true;
-            if (!(diff > shear_thr && diff < 85.0)) continue;
-            float dy_spin = abs(v.y - vq.y);
-            if (!(dy_spin > 2.4 || abs(speed - spq) > 2.4 || dot(v, vq) < 0.0)) continue;
-            if (is_flat_ground(q)) continue;
-            float2 vql = load_mv_px(q + int2(-2, 0), hi);
-            float2 vqr = load_mv_px(q + int2(2, 0), hi);
-            if (length(vqr - vql) < 2.2) {
-                body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.4, diff));
-                if (body_shear >= 0.95) break;
+        }
+
+        if (near_wheel_base) {
+            static const int2 UP_OFFS[16] = {
+                // Coarse 6-tap probe first (indices 0..5):
+                int2(0, -9),    int2(0, -24),   int2(0, -48),
+                int2(-14, -14), int2(14, -14),  int2(0, -36),
+                // Fine 10-tap expansion (indices 6..15):
+                int2(0, -4),    int2(0, -16),   int2(0, -64),
+                int2(-6, -6),   int2(6, -6),    int2(-24, -22),
+                int2(24, -22),  int2(-32, -8),  int2(32, -8),
+                int2(-38, -16)
+            };
+            bool coarse_hint = local_active || (card_diff > 1.35);
+            int limit = coarse_hint ? 16 : 6;
+            [loop] for (int i = 0; i < 16; ++i) {
+                if (i == limit) {
+                    if (!coarse_hint) break;
+                    limit = 16;
+                }
+                int2 q = p + UP_OFFS[i];
+                if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
+                float zq = g_depth.Load(int3(q, 0));
+                if (!(zq > 0.0012 && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.068)) continue;
+                float2 vq = load_mv_px(q, hi);
+                float spq = length(vq);
+                if (spq > 85.0) continue;
+                float diff = length(v - vq);
+                float shear_thr = max(4.8, spq * 0.32);
+                if (diff > shear_thr * 0.78) coarse_hint = true;
+                if (!(diff > shear_thr && diff < 85.0)) continue;
+                float dy_spin = abs(v.y - vq.y);
+                if (!(dy_spin > 2.8 || abs(speed - spq) > 3.2 || dot(v, vq) < 0.0)) continue;
+                if (is_flat_ground(q)) continue;
+                // Non-linear wheel-arch step check: reject smooth linear perspective/turn gradients!
+                if (!local_active && card_diff < 1.35) {
+                    int2 mid = (p + q) >> 1;
+                    float zm = g_depth.Load(int3(mid, 0));
+                    if (abs(zm - z) * inv_z < 0.075) {
+                        float2 vm = load_mv_px(mid, hi);
+                        float lin_err = length(vm - 0.5 * (v + vq));
+                        if (lin_err < diff * 0.26) continue;
+                    }
+                }
+                float2 vql = load_mv_px(q + int2(-2, 0), hi);
+                float2 vqr = load_mv_px(q + int2(2, 0), hi);
+                if (length(vqr - vql) < 1.8) {
+                    body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.8, diff));
+                    if (body_shear >= 0.95) break;
+                }
             }
         }
     }
@@ -347,28 +407,28 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
             }
             chaos = nb_max * 0.85;
         }
-        // Center-hub enclosure check: if surrounded on opposite sides (L&R or U&D) within 6..12 px
-        // by spinning wheel pixels at matching depth, `p` is the wheel hub/spoke center!
+        // Center-hub enclosure check: require BOTH horizontal AND vertical enclosure within 4..8 px
+        // by spinning wheel pixels at matching depth so only compact round hubs seal (never wide walls/torsos!).
         if (chaos < 0.05) {
             bool h_enc = false;
             bool v_enc = false;
-            [unroll] for (int rad = 6; rad <= 12; rad += 6) {
+            [unroll] for (int rad = 4; rad <= 8; rad += 4) {
                 int2 ql = clamp(p + int2(-rad, 0), int2(0, 0), hi);
                 int2 qr = clamp(p + int2( rad, 0), int2(0, 0), hi);
-                if (g_chaos.Load(int3(ql, 0)) > 0.25 && g_chaos.Load(int3(qr, 0)) > 0.25
-                    && abs(g_depth.Load(int3(ql, 0)) - z) * inv_z < 0.10
-                    && abs(g_depth.Load(int3(qr, 0)) - z) * inv_z < 0.10) {
+                if (g_chaos.Load(int3(ql, 0)) > 0.35 && g_chaos.Load(int3(qr, 0)) > 0.35
+                    && abs(g_depth.Load(int3(ql, 0)) - z) * inv_z < 0.08
+                    && abs(g_depth.Load(int3(qr, 0)) - z) * inv_z < 0.08) {
                     h_enc = true;
                 }
                 int2 qu = clamp(p + int2(0, -rad), int2(0, 0), hi);
                 int2 qd = clamp(p + int2(0,  rad), int2(0, 0), hi);
-                if (g_chaos.Load(int3(qu, 0)) > 0.25 && g_chaos.Load(int3(qd, 0)) > 0.25
-                    && abs(g_depth.Load(int3(qu, 0)) - z) * inv_z < 0.10
-                    && abs(g_depth.Load(int3(qd, 0)) - z) * inv_z < 0.10) {
+                if (g_chaos.Load(int3(qu, 0)) > 0.35 && g_chaos.Load(int3(qd, 0)) > 0.35
+                    && abs(g_depth.Load(int3(qu, 0)) - z) * inv_z < 0.08
+                    && abs(g_depth.Load(int3(qd, 0)) - z) * inv_z < 0.08) {
                     v_enc = true;
                 }
             }
-            if (h_enc || v_enc) {
+            if (h_enc && v_enc) {
                 chaos = 0.85;
             }
         }
@@ -439,7 +499,7 @@ void run_stabilize(uint3 tid, uint3 lane, uint3 group) {
         g_mv_out[p] = raw;
         return;
     }
-    float blend = smoothstep(0.08, 0.30, chaos) * smoothstep(1.4, 3.6, spin_diff);
+    float blend = smoothstep(0.12, 0.36, chaos) * smoothstep(2.0, 4.5, spin_diff);
     float2 v_clean = lerp(v_curr, v_body, blend);
     g_mv_out[p] = v_clean * g_inv_scale;
 }

@@ -1266,6 +1266,11 @@ static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines being made now, by workers and by title threads.
+/// True when any pipeline compilation worker or foreground caller is active or queued.
+pub(crate) fn busy() -> bool {
+    making_now() > 0 || WAITING.load(Ordering::Relaxed) > 0
+}
+
 pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
 }
@@ -1576,6 +1581,7 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(false, Ordering::Relaxed);
     sync_driver_compiler_priority(false);
     super::shed_dxil();
+    crate::bg_throttle::mark_warmup_done();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1643,6 +1649,7 @@ fn progress() {
                         "pipelines: startup queue drained, switching to steady workers"
                     );
                     super::shed_dxil();
+                    crate::bg_throttle::mark_warmup_done();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     if made >= 64 {
@@ -1916,7 +1923,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
+/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (2 on 6C/12T),
 /// overrideable via `DAGGER_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
@@ -1956,7 +1963,7 @@ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
             queue.done(worker);
             return None;
         }
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
+        // During gameplay (!bulk_building()), cap background QUEUED
         // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
         // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
         let popped = if bulk_building() || worker < cap {

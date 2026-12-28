@@ -48,6 +48,50 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 /// [`settle`], queue waits put by [`gate`].
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+fn title_heap_wanted(all: bool, own: bool) -> bool {
+    all && own
+}
+
+fn title_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let all = crate::perf_flags::env_bool(&OnceLock::new(), "DAGGER_RESIDENCY_ALIAS_POOL", "residency priority");
+        let own = crate::perf_flags::env_bool(&OnceLock::new(), "DAGGER_RESIDENCY_TITLE_HEAP", "title graphics heap HIGH residency");
+        title_heap_wanted(all, own)
+    })
+}
+
+/// Keeps the GPU's copy of the title's graphics heap (`crate::shadow`, ~174 MB)
+/// at `D3D12_RESIDENCY_PRIORITY_HIGH` so Windows WDDM does not evict it into
+/// system RAM on 8 GB cards when AliasPool heaps allocate at HIGH priority.
+/// Pinning the core TitleHeap at high residency priority prevents WDDM eviction stalls.
+/// `DAGGER_RESIDENCY_TITLE_HEAP=0` leaves it at WDDM default priority.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    let on = title_heap_enabled();
+    let result = if on {
+        let value = D3D12_RESIDENCY_PRIORITY_HIGH;
+        device.cast::<ID3D12Device1>().and_then(|d| {
+            // SAFETY: whole heap allocation (never a placed resource); object and priority outlive call.
+            unsafe { d.SetResidencyPriority(1, [Some(heap.clone().into())].as_ptr(), &value) }
+        })
+    } else {
+        Ok(())
+    };
+    FIRST.call_once(|| {
+        tracing::info!(
+            class = "TitleHeap",
+            requested = if on { "high" } else { "default" },
+            applied = on && result.is_ok(),
+            "target residency priority"
+        );
+    });
+    if let Err(error) = result {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| tracing::warn!(class = "TitleHeap", %error, "target residency priority unavailable"));
+    }
+}
+
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -232,4 +276,17 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_heap_wanted;
+
+    #[test]
+    fn title_heap_residency_policy_obeys_master_and_own_switches() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(false, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, false));
+    }
 }

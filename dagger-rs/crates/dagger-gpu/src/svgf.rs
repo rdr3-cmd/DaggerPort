@@ -22,11 +22,11 @@ use crate::hdrfix::{Guides, Repaired, guide_formats};
 use crate::host::HostList;
 
 const GROUP: u32 = 16;
-const SRVS_PER_SLOT: u32 = 9;
+const SRVS_PER_SLOT: u32 = 10;
 const UAVS_PER_SLOT: u32 = 3;
-const VIEWS_PER_PASS: u32 = SRVS_PER_SLOT + UAVS_PER_SLOT; // 12
+const VIEWS_PER_PASS: u32 = SRVS_PER_SLOT + UAVS_PER_SLOT; // 13
 const PASSES_PER_FRAME: u32 = 2;
-const VIEWS_PER_LEASE: u32 = VIEWS_PER_PASS * PASSES_PER_FRAME; // 24
+const VIEWS_PER_LEASE: u32 = VIEWS_PER_PASS * PASSES_PER_FRAME; // 26
 const FRESH_FRAMES: u64 = 4;
 
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
@@ -68,6 +68,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) fn warmup(device: &ID3D12Device) {
     if enabled() {
         let _ = pass(device, false);
+        crate::water_surface::warmup(device);
     }
 }
 
@@ -186,7 +187,7 @@ impl Pass {
             },
         ];
         let params = [
-            crate::host::root_param_constants(0, 8),
+            crate::host::root_param_constants(0, 9),
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -465,9 +466,11 @@ pub(crate) fn denoise(
     let (albedo_fmt, albedo_hw_srgb) = resolve_gbuffer_view(&albedo_tex, map.pass[map.albedo]);
     let (normals_fmt, _) = resolve_gbuffer_view(&normals_tex, map.pass[map.normals]);
     let reactive_view = reactive_res.and_then(|r| resolve_reactive_view(r, render).map(|fmt| (r, fmt)));
+    let water_depth = crate::water_surface::take(render);
     let f16x4 = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let u32x2 = DXGI_FORMAT_R32G32_UINT;
     let r8 = DXGI_FORMAT_R8_UNORM;
+    let r32f = DXGI_FORMAT_R32_FLOAT;
 
     let strong = mode() == Mode::Strong;
     let glints = crate::shadowfix::limit_glints();
@@ -481,7 +484,8 @@ pub(crate) fn denoise(
         | (u32::from(motion_bias) << 4)
         | (u32::from(in_place) << 5)
         | (u32::from(reactive_view.is_some()) << 6)
-        | (u32::from(wheel_chaos.is_some()) << 7);
+        | (u32::from(wheel_chaos.is_some()) << 7)
+        | (u32::from(water_depth.is_some()) << 8);
     let sigma_l: f32 = if strong { 4.8 } else { 3.4 };
     let max_hist: f32 = if strong { 12.0 } else { 8.0 };
     let groups = (w.div_ceil(GROUP), h.div_ceil(GROUP));
@@ -518,9 +522,14 @@ pub(crate) fn denoise(
         } else {
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r8)), cpu(0, 8));
         }
-        device.CreateUnorderedAccessView(&hist_curr, None::<&ID3D12Resource>, Some(&uav_desc(f16x4)), cpu(0, 9));
-        device.CreateUnorderedAccessView(&state_curr, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(0, 10));
-        device.CreateUnorderedAccessView(&bias, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(0, 11));
+        if let Some(ref wd_tex) = water_depth {
+            device.CreateShaderResourceView(wd_tex, Some(&srv_desc(r32f)), cpu(0, 9));
+        } else {
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r32f)), cpu(0, 9));
+        }
+        device.CreateUnorderedAccessView(&hist_curr, None::<&ID3D12Resource>, Some(&uav_desc(f16x4)), cpu(0, 10));
+        device.CreateUnorderedAccessView(&state_curr, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(0, 11));
+        device.CreateUnorderedAccessView(&bias, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(0, 12));
 
         // --- Fused Pass 1 descriptors: 20x20 LDS 2-Ring A-Trous + Albedo Re-Mod (hist_curr -> out_target) ---
         device.CreateShaderResourceView(&hist_curr, Some(&srv_desc(f16x4)), cpu(1, 0));
@@ -541,27 +550,49 @@ pub(crate) fn denoise(
         } else {
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r8)), cpu(1, 8));
         }
-        device.CreateUnorderedAccessView(out_target, None::<&ID3D12Resource>, Some(&uav_desc(out_fmt)), cpu(1, 9));
-        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(1, 10));
-        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(1, 11));
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_desc(r32f)), cpu(1, 9));
+        device.CreateUnorderedAccessView(out_target, None::<&ID3D12Resource>, Some(&uav_desc(out_fmt)), cpu(1, 10));
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(u32x2)), cpu(1, 11));
+        device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav_desc(r8)), cpu(1, 12));
 
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
 
         // Pass 0 (Dedicated PSO: 18x18 LDS Temporal accumulation + NaN/wall-line repair)
+        let night_lift = crate::sharpen::shadow_lift();
         l.SetPipelineState(&pass.pso_pass0);
         crate::barriers::record_textures7(&list.list7, &[hist_uav, state_uav, bias_uav]);
-        let p0 = [w, h, 0u32, flags, mv_scale[0].to_bits(), mv_scale[1].to_bits(), sigma_l.to_bits(), max_hist.to_bits()];
-        l.SetComputeRoot32BitConstants(0, 8, p0.as_ptr().cast(), 0);
+        let p0 = [
+            w,
+            h,
+            0u32,
+            flags,
+            mv_scale[0].to_bits(),
+            mv_scale[1].to_bits(),
+            sigma_l.to_bits(),
+            max_hist.to_bits(),
+            night_lift.to_bits(),
+        ];
+        l.SetComputeRoot32BitConstants(0, 9, p0.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, gpu(0));
         l.Dispatch(groups.0, groups.1, 1);
 
-        // Fused Pass 1 (Dedicated PSO: 20x20 LDS 16-tap diamond 5x5 A-Trous + Albedo re-modulation)
+        // Fused Pass 1 (Dedicated PSO: 20x20 LDS 16-tap diamond 5x5 A-Trous + Albedo re-modulation + depth/albedo night shadow recovery)
         crate::cardzones::own(list, "layer: SVGF Pass 1 (atrous+remod)");
         l.SetPipelineState(&pass.pso_pass1);
         crate::barriers::record_textures7(&list.list7, &[hist_srv, state_srv, bias_srv, out_uav]);
-        let p1 = [w, h, 1u32, flags, mv_scale[0].to_bits(), mv_scale[1].to_bits(), sigma_l.to_bits(), max_hist.to_bits()];
-        l.SetComputeRoot32BitConstants(0, 8, p1.as_ptr().cast(), 0);
+        let p1 = [
+            w,
+            h,
+            1u32,
+            flags,
+            mv_scale[0].to_bits(),
+            mv_scale[1].to_bits(),
+            sigma_l.to_bits(),
+            max_hist.to_bits(),
+            night_lift.to_bits(),
+        ];
+        l.SetComputeRoot32BitConstants(0, 9, p1.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, gpu(1));
         l.Dispatch(groups.0, groups.1, 1);
 
@@ -628,6 +659,9 @@ pub(crate) fn denoise(
     if let Some(w_tex) = wheel_chaos {
         list.keep(w_tex);
     }
+    if let Some(ref wd_tex) = water_depth {
+        list.keep(wd_tex);
+    }
     if let Some(ref out_hdr) = out_hdr_opt {
         list.keep(out_hdr);
     }
@@ -664,5 +698,33 @@ mod tests {
             .unwrap_or_else(|e| panic!("svgf pass1 shader failed to compile: {e}"));
         assert!(p0.len() > 64);
         assert!(p1.len() > 64);
+    }
+
+    #[test]
+    fn ocean_water_mask_and_underwater_caustic_guards_match_shader_rules() {
+        let is_water_px = |my_wz: f32, my_z: f32| -> bool {
+            (my_wz > 1e-5 && my_wz <= 1.0) && (my_z <= 0.0 || my_wz >= my_z * 0.999)
+        };
+        let is_underwater_caustic = |rgb: [f32; 3]| -> bool {
+            rgb[2] > rgb[0] * 1.35 && rgb[1] > rgb[0] * 1.12
+        };
+
+        // 1) Deep ocean (no seafloor in G-buffer: my_z == 0.0) -> bypassed cleanly.
+        assert!(is_water_px(0.015, 0.0));
+        // 2) Shallow coastal ocean/bay (water surface nearer than seafloor in Reversed-Z) -> bypassed.
+        assert!(is_water_px(0.045, 0.022));
+        // 3) Coplanar water/seabed edge within 0.1% -> bypassed.
+        assert!(is_water_px(0.04496, 0.045));
+        // 4) Boat hull, pier piling, rock, or swimmer sticking ABOVE water (gbuf nearer than water) -> NOT bypassed!
+        assert!(!is_water_px(0.045, 0.085));
+        // 5) Dry land / road with no water depth -> NOT bypassed!
+        assert!(!is_water_px(0.0, 0.085));
+
+        // 6) Underwater turquoise/cyan seabed caustic ribbons are protected from flat-road 1b erasure.
+        assert!(is_underwater_caustic([0.08, 0.28, 0.42]));
+        assert!(is_underwater_caustic([0.04, 0.15, 0.30]));
+        // 7) Warm/white night car headlights & sodium streetlights still pass into 1b repair.
+        assert!(!is_underwater_caustic([0.45, 0.42, 0.38]));
+        assert!(!is_underwater_caustic([0.55, 0.38, 0.12]));
     }
 }

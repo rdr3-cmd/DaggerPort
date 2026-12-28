@@ -834,6 +834,11 @@ static COMMITTED_FAST: [(std::sync::atomic::AtomicUsize, std::sync::atomic::Atom
     [const { (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)) }; COMMITTED_FAST_CAP];
 static COMMITTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Snapshot of all committed title heaps `(base, len)` for idle empty-page working-set trimming.
+pub(crate) fn committed_heaps() -> Vec<(usize, usize)> {
+    COMMITTED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
 /// `at`.

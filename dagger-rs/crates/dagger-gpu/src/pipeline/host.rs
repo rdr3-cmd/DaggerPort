@@ -767,6 +767,10 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// True for `CS_TemporalResolve2_Water` (`9a33a94e28209a2f`, full-res water resolve).
+    pub(crate) water_resolve: bool,
+    /// True for the title's water ray prepass (`049459e0c78e0d50` | `11276d0c8bbe180a`).
+    pub(crate) water_prepass: bool,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -1199,6 +1203,10 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let first_hash = bound.first().map(|s| s.shader.hash.as_str()).unwrap_or("");
+            let water_resolve = first_hash.eq_ignore_ascii_case("9a33a94e28209a2f");
+            let water_prepass = first_hash.eq_ignore_ascii_case("049459e0c78e0d50")
+                || first_hash.eq_ignore_ascii_case("11276d0c8bbe180a");
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -1220,6 +1228,8 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                water_resolve,
+                water_prepass,
             });
         }
         let Some(g) = g else {
@@ -1301,6 +1311,8 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                water_resolve: false,
+                water_prepass: false,
             });
         }
 
@@ -1463,6 +1475,8 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            water_resolve: false,
+            water_prepass: false,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

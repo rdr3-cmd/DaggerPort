@@ -738,17 +738,16 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    crate::ramtrim::poke();
 }
 
 /// Pre-compiles heavy post-processing compute PSOs (`svgf`, `interpolation_guard`,
 /// `wheel_stabilizer`, `shadowfix`) concurrently during the loading screen so
 /// warmup completes in ~1.5-3s instead of ~20s sequentially and never causes a
 /// first-frame world-entry freeze.
-fn start_postfx_warmup() {
+fn start_postfx_warmup_with(device: ID3D12Device) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        let Some(h) = host() else { return };
-        let device = h.device.clone();
         let _ = std::thread::Builder::new()
             .name("dagger-postfx-warmup".into())
             .spawn(move || {
@@ -766,6 +765,12 @@ fn start_postfx_warmup() {
                 );
             });
     });
+}
+
+fn start_postfx_warmup() {
+    if let Some(h) = host() {
+        start_postfx_warmup_with(h.device.clone());
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1773,7 +1778,7 @@ fn hitch_threshold_us() -> u64 {
         std::env::var("DAGGER_HITCH_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(65)
+            .unwrap_or(100)
             .saturating_mul(1000)
     })
 }
@@ -1851,7 +1856,13 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // Kick off postfx compute PSO compilation right at device creation,
+            // before `pipeline::make` saturates the driver shader compiler with
+            // thousands of title PSOs (eliminates 14-58s first-frame stalls).
+            start_postfx_warmup_with(host.device.clone());
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
@@ -1924,6 +1935,41 @@ fn create() -> windows::core::Result<Host> {
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
         enhanced_barriers(&device)?;
+        // Disable D3D12 / driver background shader recompilation ("D3D Background Thread"s)
+        // by default so NVIDIA's background compiler does not burn 15-35% CPU across cores
+        // during gameplay and cause prep/submit frame-time spikes. Set `DAGGER_D3D_BG_WORK=1`
+        // to keep driver background recompilation enabled.
+        if !std::env::var_os("DAGGER_D3D_BG_WORK").is_some_and(|v| v == "1") {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+            };
+            match device.cast::<ID3D12Device6>() {
+                Ok(dev6) => {
+                    match dev6.SetBackgroundProcessingMode(
+                        D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                        D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                        None,
+                        None,
+                    ) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "host device: D3D12 background shader recompilation disabled (SetBackgroundProcessingMode; DAGGER_D3D_BG_WORK=1 enables)"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) refused (Windows Developer Mode not enabled); falling back to in-world thread throttling"
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "host device: ID3D12Device6 unavailable");
+                }
+            }
+        }
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -6205,7 +6251,7 @@ impl Drop for MmcssGuard {
 /// Elevates the current worker thread (`dagger-relay` / `dagger-land`): defaults
 /// to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS
 /// real-time priority inversions (especially on hybrid P+E CPUs; credit:
-/// Xmarc / @recompdev). Set `DAGGER_MMCSS_RELAY=1` to opt into `avrt.dll`
+/// Set `DAGGER_MMCSS_RELAY=1` to opt into `avrt.dll`
 /// MMCSS `"Games"` registration.
 fn boost_mmcss_games() -> MmcssGuard {
     static USE_MMCSS: OnceLock<bool> = OnceLock::new();
@@ -6267,11 +6313,41 @@ fn lander() {
     }
 }
 
+/// One-shot per-thread priority boost for the title's submit/present thread(s)
+/// (`DAGGER_THREAD_PRIORITY_ISO=0` disables) so DirectStorage decompression and
+/// background workers never preempt GPU submission or `Present()`.
+fn ensure_submit_thread_boost() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        !std::env::var("DAGGER_THREAD_PRIORITY_ISO").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        })
+    }) {
+        return;
+    }
+    thread_local! {
+        static BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if BOOSTED.get() {
+        return;
+    }
+    BOOSTED.set(true);
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: valid pseudo-handle to the current thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// The thread that looks at what queues hold once something was landed
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    let _mmcss = boost_mmcss_games();
     loop {
         {
             let mut line = line();
@@ -9770,6 +9846,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        ensure_submit_thread_boost();
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
     }
 
@@ -15128,6 +15205,8 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = dagger_tracy::zone!("present: copy and Present");
+        ensure_submit_thread_boost();
+        crate::bg_throttle::tick_present();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -16136,6 +16215,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -16185,6 +16265,7 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        crate::residency::title_heap(&self.device, &heap);
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }

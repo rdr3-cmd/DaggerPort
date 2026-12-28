@@ -26,6 +26,18 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// One Wave32 group publishes one atlas entry per tile. The lane that chose
+// the entry also wrote the tile table. Read its register directly instead of
+// relying on other lanes seeing an unsynchronised groupshared store.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    // An earlier return can leave a tile without its writer. Never read an
+    // inactive lane. Values below 256 tell the store path to skip the atlas.
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
@@ -116,9 +128,7 @@ struct ShadowRaysHit
     uint cap;
 };
 
-// Vector loads and cached view shifts by ZerefDragnee1l (larpcity/larp #3765), via recompdev/tequila
-// 94e3ef88. The four adaptive or reduced-rate callers also use Hoernchen's pre-branch ballots
-// (larpcity/larp #3958) so DXC cannot split the allocation mask across the two branch arms.
+// Vector loads, cached view shifts, and pre-branch ballots keep DXC from splitting the allocation mask across branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
 uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
@@ -601,7 +611,7 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   flags enter as D3D12 uses them). No opacity flag: the opaque test is live (triangle +48 bit 0 and the
 //   instance's flags, 0x2400-0x2444), so the host decides from the geometry's and the instance's flags,
 //   and only non-opaque candidates reach the body. Mask 0xD5 (instance +48 & 0xD5000000, 0x21B4).
-// - The host can skip procedural primitives because dagger rt::describe accepts only triangles.
+// - The host can skip procedural primitives because dagger-gpu rt::describe accepts only triangles.
 // - The ray: [t min, t max) on the console (0x23D0, 0x23E0), [t min, t max] on the host; a candidate at
 //   exactly t max may differ. D3D12 takes no t min below 0: the host traces
 //   [max(t min, 0), t max], so a candidate in [t min, 0) is not found. A ray with a NaN, or with no

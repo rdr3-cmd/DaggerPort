@@ -306,6 +306,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, pressure: bool) -> bo
 /// Trim one cold spare per tick, or all empty uploads under memory pressure.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    crate::emptypages::second(crate::emptypages::phys_headroom());
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }

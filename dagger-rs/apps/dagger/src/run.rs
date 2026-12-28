@@ -286,12 +286,19 @@ pub fn run(
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    let image_size = image.info().size_of_image as usize;
+    crate::hair::install(image.base(), image_size);
+    crate::cull_area::install(image.base(), image_size);
+    // SAFETY: `image.base()` is the mapped image for `hash`, before the title runs.
+    unsafe { crate::speeddrop::install(&hash, image.base()) };
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // SAFETY: `image.base()..image.base()+image_size` is the mapped title image, before title threads start.
+    unsafe { crate::spinfixes::install(image.base(), image_size) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

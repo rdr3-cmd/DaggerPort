@@ -475,6 +475,23 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+/// Maximum total thread groups allowed in one direct compute dispatch (`1 << 20`),
+/// matching `GROUPS` in the GPU indirect clamp shader.
+pub(crate) const MOST_GROUPS: u64 = 1 << 20;
+
+/// Bounds a direct compute dispatch so runaway particle/explosion dispatches
+/// cannot hang or TDR the display driver.
+/// Axes without `group_base` splitting are capped at `PART` (65,535); dispatches
+/// whose total product exceeds `MOST_GROUPS` (1,048,576) run empty.
+pub(crate) fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let [x, y, z] = groups;
+    let bounded = [if has_group_base { x } else { x.min(PART) }, y.min(PART), z.min(PART)];
+    let total = u64::from(bounded[0])
+        .saturating_mul(u64::from(bounded[1]))
+        .saturating_mul(u64::from(bounded[2]));
+    let out = if total > MOST_GROUPS { [0; 3] } else { bounded };
+    (out, out != groups)
+}
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -908,5 +925,23 @@ mod tests {
             panic!("indirect SOURCE failed to compile ({e}): {msg:?}");
         }
         assert!(code.is_some());
+    }
+
+    #[test]
+    fn direct_dispatch_clamp_stops_explosion_runaways_while_keeping_valid_work() {
+        // Normal gameplay dispatches (including 1024x1024x1 = MOST_GROUPS) stay untouched.
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(clamp_direct_dispatch(kept, false), (kept, false), "{kept:?}");
+        }
+        // Single-axis overflow without group_base is clamped cleanly to PART (65,535).
+        assert_eq!(clamp_direct_dispatch([PART + 1, 1, 1], false), ([PART, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([u32::MAX, 0, 1], false), ([PART, 0, 1], true));
+        // With group_base splitting, x > PART within MOST_GROUPS stays intact for multi-part dispatch.
+        assert_eq!(clamp_direct_dispatch([PART + 100, 1, 1], true), ([PART + 100, 1, 1], false));
+        // Runaway particle/explosion dispatches exceeding MOST_GROUPS (1 << 20) run empty (0x0x0) -> zero TDR!
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(clamp_direct_dispatch(runaway, false), ([0; 3], true), "{runaway:?}");
+            assert_eq!(clamp_direct_dispatch(runaway, true), ([0; 3], true), "split {runaway:?}");
+        }
     }
 }

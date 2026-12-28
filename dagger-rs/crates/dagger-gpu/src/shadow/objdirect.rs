@@ -212,21 +212,39 @@ pub(crate) mod check {
 }
 
 /// `DAGGER_OBJECT_DIRECT`'s line with the frame line, when in use.
+/// Throttled to once every 30 s (accumulating exact per-frame averages across
+/// the window) to avoid synchronous per-second log flushes on hot paths.
 pub(crate) fn line(frames: f64) {
     if !crate::bufobj::direct_wanted() && !super::object_direct_active() {
         return;
     }
     #[cfg(feature = "diagnostics")]
     check::line();
-    let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let delta: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    static WINDOW: Mutex<Option<(std::time::Instant, [u64; 4], f64)>> = Mutex::new(None);
+    let (c, total_frames) = {
+        let mut w = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let entry = w.get_or_insert((now, [0; 4], 0.0));
+        for i in 0..4 {
+            entry.1[i] += delta[i];
+        }
+        entry.2 += frames;
+        if now.duration_since(entry.0) < std::time::Duration::from_secs(30) {
+            return;
+        }
+        let out = (entry.1, entry.2.max(1.0));
+        *entry = (now, [0; 4], 0.0);
+        out
+    };
     let all = c[0] + c[2];
     tracing::info!(
         "buffer objects written in place at their closes (DAGGER_OBJECT_DIRECT=1) per frame: {:.1} ({:.2} MB); queued \
          instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place",
-        c[0] as f64 / frames,
-        c[1] as f64 / 1e6 / frames,
-        c[2] as f64 / frames,
-        c[3] as f64 / 1e6 / frames,
+        c[0] as f64 / total_frames,
+        c[1] as f64 / 1e6 / total_frames,
+        c[2] as f64 / total_frames,
+        c[3] as f64 / 1e6 / total_frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
 }

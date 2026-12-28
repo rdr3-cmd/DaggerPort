@@ -171,10 +171,11 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// - Series S: 42% of the lesser of dedicated memory and process budget
 ///   (~2940 MB on 7000 MB), giving wall signs, billboards, NPCs, and vehicles
 ///   +27% more category budget over the cramped 33% floor.
-/// - Series X: 36% of the lesser of dedicated memory and process budget
-///   (~2520 MB on 7000 MB), accounting for Series X's ~615 MB larger fixed
-///   render-target & RT footprint so 8 GB cards stay at `over_budget_mb = 0`
-///   and `level = 0` while still exceeding Series S's original 2310 MB target.
+/// - Series X: 42% of hardware DXGI budget (~3000 MB on 7150 MB), funded by
+///   capping static overflow `Geometry` at 256 MiB in `cardmem::may_place_geometry`
+///   (~350-625 MiB reclaimed!), lifting world/building Category 0 from a starved
+///   674 MB to ~893 MB so distant buildings, signs, and screens stay crisp instead
+///   of getting stuck at coarse Minecraft mips (`probe_17..20`).
 fn auto_category_target_for(
     asked: u64,
     process_budget: u64,
@@ -188,7 +189,7 @@ fn auto_category_target_for(
         return 0;
     }
     let pct = match console {
-        crate::console::Console::SeriesX => 36,
+        crate::console::Console::SeriesX => 42,
         crate::console::Console::SeriesS => 42,
     };
     ((process_budget.min(physical) * pct) / 100) & !0xFFFF
@@ -224,7 +225,9 @@ fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    // Size streaming category budgets from the hardware DXGI budget (`f.system`) rather than
+    // a lower `--card-budget` compaction watermark so world textures are never starved!
+    let process = crate::cardmem::figures().map_or(0, |f| if f.system > 0 { f.system } else { f.budget });
     let asked = auto_category_target_for(asked, process, physical, crate::console::current());
     if asked == 0 {
         return;
@@ -1994,7 +1997,7 @@ mod tests {
         assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), (((6 << 30) * 42) / 100) & !0xFFFF);
         assert_eq!(
             auto_category_target_for(0, 8 << 30, 8 << 30, crate::console::Console::SeriesX),
-            (((8 << 30) * 36) / 100) & !0xFFFF
+            (((8 << 30) * 42) / 100) & !0xFFFF
         );
         assert_eq!(auto_category_target_for(0, 16 << 30, 16 << 30, crate::console::Console::SeriesX), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);

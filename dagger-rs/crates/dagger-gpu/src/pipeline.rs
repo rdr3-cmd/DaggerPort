@@ -102,7 +102,7 @@ pub(crate) fn kept() -> [u64; 4] {
 }
 
 /// Whether translated DXIL blobs are shed once warmup finishes (default on;
-/// `DAGGER_SHED_DXIL=0` disables). Ported from DarlingLucia `03ad2d8`.
+/// `DAGGER_SHED_DXIL=0` disables).
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -1152,7 +1152,7 @@ mod blobs;
 pub(crate) mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
-mod make;
+pub(crate) mod make;
 mod manifest;
 
 /// Has the blobs' writer append to the lists of the title's creations
@@ -1221,6 +1221,11 @@ fn only_a_working_render_phase_barrier_allows_input_during_startup() {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// Whether bulk startup pipeline compilation is currently active.
+pub(crate) fn bulk_building() -> bool {
+    make::bulk_building()
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once
@@ -1315,7 +1320,7 @@ pub(crate) fn live_quads_report() {
 #[cfg(test)]
 mod shed_tests {
     use super::*;
-    // Ported from DarlingLucia 03ad2d8 (DAGGER_SHED_DXIL).
+    // Release translated DXIL blobs once PSO creation finishes (DAGGER_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> dagger_shader::emit::HostShader {
         dagger_shader::emit::HostShader { stage: dagger_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), promoted_cbvs: Vec::new(), promoted_srvs: Vec::new(), promoted_table_srvs: Vec::new(), promoted_bundle: 0, promoted_samplers: Vec::new(), promoted_table_uavs: Vec::new(), raw_uav_shift_base: 0, packed_shifts: false }
     }

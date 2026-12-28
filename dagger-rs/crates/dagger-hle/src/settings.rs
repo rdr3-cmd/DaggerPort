@@ -22,6 +22,9 @@
 //! the menu (`dagger_game::settings::Setting::at_launch`).
 
 mod file;
+mod menu;
+
+pub use menu::menu_poll;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -709,8 +712,12 @@ fn is_distant_default_controlled(key: &str) -> bool {
             | "tex_lod_scale_global"
             | "tex_lod_scale_buildings"
             | "tex_lod_scale_objects"
+            | "tex_lod_scale_hd"
             | "tex_lod_scale_lod"
+            | "tex_lod_scale_slod1"
+            | "hair_gpu_memory_budget"
             | "hair_simulation_quality"
+            | "fur_display_quality"
     )
 }
 
@@ -784,18 +791,35 @@ unsafe fn apply_distant_defaults(
                 let boosted = (base * scale * mult).clamp(0.15, 2.5_f64.max(base * scale));
                 (boosted > base * scale + 0.001).then_some(boosted)
             }
-            "tex_lod_scale_global" | "tex_lod_scale_buildings" | "tex_lod_scale_objects" | "tex_lod_scale_lod"
-                if scale >= 1.0 && base > 0.0 =>
-            {
-                // Sharpen mip selection for distant buildings, skyline, highway signs, and objects
-                // (+25% on 8 GB, +35% on >=10 GB) — ZERO extra CPU geometry draw calls!
-                let mult = if high_vram { 1.35 } else { 1.25 };
-                let boosted = (base * mult).clamp(0.25, 8.0_f64.max(base));
-                (boosted > base + 0.001).then_some(boosted)
+            // RAGE `tex_lod_scale_*` is a DISTANCE-TO-MIP MULTIPLIER (smaller = SHARPER mip at
+            // distance! Compare native defaults: mat_high=0.25, mat_med=0.5, mat_low=1.0, hd=1.0,
+            // lod=2.0, slod1=4.0, slod2=8.0). NEVER multiply > 1.0 (which degrades textures into
+            // blocky Minecraft mips!). Keep global/hd at native 1.0 on 8 GB cards to stay inside
+            // VRAM budget while tightening distant buildings/objects/lod/slod1 for crisp skylines!
+            "tex_lod_scale_buildings" if scale >= 1.0 && base > 0.0 => {
+                let want = if high_vram { base * 0.65 } else { base * 0.75 };
+                (want < base - 0.001).then_some(want.max(0.25))
             }
-            "hair_simulation_quality" => {
+            "tex_lod_scale_objects" if scale >= 1.0 && base > 0.0 => {
+                let want = if high_vram { base * 0.75 } else { base * 0.85 };
+                (want < base - 0.001).then_some(want.max(0.25))
+            }
+            "tex_lod_scale_lod" if scale >= 1.0 && base > 0.0 => {
+                let want = if high_vram { base * 0.50 } else { base * 0.625 };
+                (want < base - 0.001).then_some(want.max(0.50))
+            }
+            "tex_lod_scale_slod1" if scale >= 1.0 && base > 0.0 => {
+                let want = if high_vram { base * 0.50 } else { base * 0.625 };
+                (want < base - 0.001).then_some(want.max(1.0))
+            }
+            "hair_gpu_memory_budget" => {
+                // Keep full strand-hair density on characters & NPCs: High (2) on 8 GB, Ultra (3) on >=10 GB.
+                let want = if high_vram { 3.0 } else { 2.0 };
+                (base < want).then_some(want)
+            }
+            "hair_simulation_quality" | "fur_display_quality" => {
                 // Ensure hair collision simulation (e.g. Lucia's hair against hoodie/collar)
-                // runs at least at High (2).
+                // and fur/beard/eyebrow rendering run at least at High (2).
                 (base < 2.0).then_some(2.0)
             }
             _ => None,

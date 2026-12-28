@@ -15,7 +15,7 @@ using Microsoft.Win32;
 static class Setup
 {
     const string AppName = "GTA Vi";
-    const string Version = "2.2";
+    const string Version = "2.3";
     const string TitleExe = "game_scarlett_master.exe";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DaggerPort-GTAVi";
     static readonly Color Bg = Color.FromArgb(14, 10, 22), Card = Color.FromArgb(26, 20, 38), Fg = Color.FromArgb(236, 238, 243),

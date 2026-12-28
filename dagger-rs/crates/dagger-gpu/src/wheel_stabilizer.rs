@@ -417,11 +417,434 @@ pub(crate) fn stabilize(
 mod tests {
     use super::SOURCE;
 
+    fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn len2(v: [f32; 2]) -> f32 {
+        (v[0] * v[0] + v[1] * v[1]).sqrt()
+    }
+
+    fn sub2(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+        [a[0] - b[0], a[1] - b[1]]
+    }
+
+    fn dot2(a: [f32; 2], b: [f32; 2]) -> f32 {
+        a[0] * b[0] + a[1] * b[1]
+    }
+
+    fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+
+    struct SimScene {
+        w: usize,
+        h: usize,
+        depth: Vec<f32>,
+        mv: Vec<[f32; 2]>,
+        normals: Vec<[f32; 3]>,
+    }
+
+    impl SimScene {
+        fn new(w: usize, h: usize) -> Self {
+            Self {
+                w,
+                h,
+                depth: vec![0.005; w * h],
+                mv: vec![[0.0, -40.0]; w * h],
+                normals: vec![[0.0, 0.0, 1.0]; w * h], // flat ground default
+            }
+        }
+
+        fn idx(&self, x: i32, y: i32) -> usize {
+            let cx = x.clamp(0, self.w as i32 - 1) as usize;
+            let cy = y.clamp(0, self.h as i32 - 1) as usize;
+            cy * self.w + cx
+        }
+
+        fn is_flat_ground(&self, x: i32, y: i32) -> bool {
+            self.normals[self.idx(x, y)][2] > 0.72
+        }
+
+        fn is_sloped_ground(&self, x: i32, y: i32) -> bool {
+            self.normals[self.idx(x, y)][2] > 0.60
+        }
+
+        fn is_planar_vertical_panel(&self, x: i32, y: i32) -> bool {
+            let nc = self.normals[self.idx(x, y)];
+            if nc[2].abs() > 0.35 {
+                return false;
+            }
+            for (dx, dy) in [(-5, 0), (5, 0), (0, -5), (0, 5)] {
+                let nq = self.normals[self.idx(x + dx, y + dy)];
+                if dot3(nc, nq) < 0.965 {
+                    return false;
+                }
+            }
+            true
+        }
+
+        /// Pixel-exact CPU mirror of `wheel_stabilizer.hlsl` v5 Pass 0 (`run_detect`).
+        fn run_detect(&self) -> Vec<f32> {
+            const MIN_WHEEL_Z: f32 = 0.00065;
+            const MAX_WHEEL_Z: f32 = 0.45;
+            const MAX_VALID_SPEED: f32 = 135.0;
+            let mut out = vec![0.0_f32; self.w * self.h];
+            let hi_x = self.w as i32 - 1;
+            let hi_y = self.h as i32 - 1;
+
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let p = y * self.w + x;
+                    let z = self.depth[p];
+                    if y * 5 < self.h || !(z > 0.0012 && z < MAX_WHEEL_Z) {
+                        continue;
+                    }
+                    let v = self.mv[p];
+                    let speed = len2(v);
+                    if speed > MAX_VALID_SPEED {
+                        continue;
+                    }
+                    let inv_z = 1.0 / z.max(1e-5);
+                    let ix = x as i32;
+                    let iy = y as i32;
+
+                    let load = |dx: i32, dy: i32| {
+                        let i = self.idx(ix + dx, iy + dy);
+                        (self.depth[i], self.mv[i])
+                    };
+                    let ok = |dz: f32, dv: [f32; 2]| {
+                        dz > MIN_WHEEL_Z && dz < MAX_WHEEL_Z && (dz - z).abs() * inv_z < 0.025 && len2(dv) <= MAX_VALID_SPEED
+                    };
+                    let (zl, vl) = load(-1, 0);
+                    let (zr, vr) = load(1, 0);
+                    let (zu, vu) = load(0, -1);
+                    let (zd, vd) = load(0, 1);
+                    let (ok_l, ok_r, ok_u, ok_d) = (ok(zl, vl), ok(zr, vr), ok(zu, vu), ok(zd, vd));
+
+                    let curl = if ok_l && ok_r && ok_u && ok_d {
+                        ((vr[1] - vl[1]) - (vd[0] - vu[0])).abs() * 0.5
+                    } else {
+                        0.0
+                    };
+                    let curl_score = smoothstep(1.10, 2.50, curl);
+
+                    let mut jump1d = 0.0_f32;
+                    if ok_l && ok_r {
+                        jump1d = jump1d.max(len2(sub2(v, vl)).min(len2(sub2(v, vr))) + 0.5 * len2(sub2(vr, vl)));
+                    }
+                    if ok_u && ok_d {
+                        jump1d = jump1d.max(len2(sub2(v, vu)).min(len2(sub2(v, vd))) + 0.5 * len2(sub2(vd, vu)));
+                    }
+                    let jump_thr = 4.2_f32.max(speed * 0.30);
+                    let jump_score = smoothstep(jump_thr, jump_thr + 3.6, jump1d);
+
+                    let mut v_sum = v;
+                    let mut cnt = 1.0_f32;
+                    let mut max_spd = speed;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let (nz, nv) = load(dx, dy);
+                            let nspd = len2(nv);
+                            if ok(nz, nv) {
+                                v_sum[0] += nv[0];
+                                v_sum[1] += nv[1];
+                                max_spd = max_spd.max(nspd);
+                                cnt += 1.0;
+                            }
+                        }
+                    }
+                    let mut spread_score = 0.0_f32;
+                    let mut mv_std = 0.0_f32;
+                    if cnt >= 5.0 {
+                        let v_mean = [v_sum[0] / cnt, v_sum[1] / cnt];
+                        let d0 = sub2(v, v_mean);
+                        let mut var_sum = dot2(d0, d0);
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let (nz, nv) = load(dx, dy);
+                                if ok(nz, nv) {
+                                    let dv = sub2(nv, v_mean);
+                                    var_sum += dot2(dv, dv);
+                                }
+                            }
+                        }
+                        mv_std = (var_sum / cnt).sqrt();
+                        spread_score = smoothstep(1.65, 4.00, mv_std)
+                            * smoothstep(2.5_f32.max(max_spd * 0.16), 4.5_f32.max(max_spd * 0.30), mv_std);
+                    }
+
+                    if curl_score <= 0.0 && jump_score <= 0.0 && spread_score <= 0.0 && speed <= 1.8 {
+                        continue;
+                    }
+                    if self.is_flat_ground(ix, iy) {
+                        continue;
+                    }
+                    if self.is_sloped_ground(ix, iy)
+                        && (self.is_sloped_ground(ix, iy + 4) || self.is_sloped_ground(ix, iy + 8))
+                    {
+                        let vb = if self.is_sloped_ground(ix, iy + 4) {
+                            self.mv[self.idx(ix, iy + 4)]
+                        } else {
+                            self.mv[self.idx(ix, iy + 8)]
+                        };
+                        if len2(sub2(vb, v)) < 4.5_f32.max(speed * 0.28) {
+                            continue;
+                        }
+                    }
+
+                    let local_active = curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0;
+                    let card_diff = if ok_l && ok_r && ok_u && ok_d {
+                        len2(sub2(v, vl))
+                            .max(len2(sub2(v, vr)))
+                            .max(len2(sub2(v, vu)))
+                            .max(len2(sub2(v, vd)))
+                    } else {
+                        0.0
+                    };
+                    let flat_panel = !local_active
+                        && curl < 0.90
+                        && mv_std < 1.35
+                        && card_diff < 1.35
+                        && self.is_planar_vertical_panel(ix, iy);
+
+                    let mut body_shear = 0.0_f32;
+                    if !flat_panel && (speed > 2.0 || local_active) {
+                        let mut near_wheel_base = local_active || card_diff > 1.45;
+                        if !near_wheel_base {
+                            for dy in [12, 24, 38, 54] {
+                                let bi = self.idx(ix, iy + dy);
+                                let zb = self.depth[bi];
+                                if zb > MIN_WHEEL_Z && zb < MAX_WHEEL_Z {
+                                    let dz_b = (zb - z).abs() * inv_z;
+                                    if self.is_sloped_ground(ix, iy + dy) && dz_b < 0.14 {
+                                        near_wheel_base = true;
+                                        break;
+                                    }
+                                    if dz_b < 0.065 && len2(sub2(self.mv[bi], v)) > 4.5_f32.max(speed * 0.35) {
+                                        near_wheel_base = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if near_wheel_base {
+                            const UP_OFFS: [(i32, i32); 16] = [
+                                (0, -9), (0, -24), (0, -48), (-14, -14), (14, -14), (0, -36),
+                                (0, -4), (0, -16), (0, -64), (-6, -6), (6, -6), (-24, -22),
+                                (24, -22), (-32, -8), (32, -8), (-38, -16),
+                            ];
+                            let mut coarse_hint = local_active || card_diff > 1.35;
+                            let mut limit = if coarse_hint { 16 } else { 6 };
+                            for (i, &(ox, oy)) in UP_OFFS.iter().enumerate() {
+                                if i == limit {
+                                    if !coarse_hint {
+                                        break;
+                                    }
+                                    limit = 16;
+                                }
+                                let (qx, qy) = (ix + ox, iy + oy);
+                                if qx < 2 || qy < 2 || qx > hi_x - 2 || qy > hi_y - 2 {
+                                    continue;
+                                }
+                                let qi = self.idx(qx, qy);
+                                let zq = self.depth[qi];
+                                if !(zq > 0.0012 && zq < MAX_WHEEL_Z && (zq - z).abs() * inv_z < 0.068) {
+                                    continue;
+                                }
+                                let vq = self.mv[qi];
+                                let spq = len2(vq);
+                                if spq > 85.0 {
+                                    continue;
+                                }
+                                let diff = len2(sub2(v, vq));
+                                let shear_thr = 4.8_f32.max(spq * 0.32);
+                                if diff > shear_thr * 0.78 {
+                                    coarse_hint = true;
+                                }
+                                if !(diff > shear_thr && diff < 85.0) {
+                                    continue;
+                                }
+                                let dy_spin = (v[1] - vq[1]).abs();
+                                if !(dy_spin > 2.8 || (speed - spq).abs() > 3.2 || dot2(v, vq) < 0.0) {
+                                    continue;
+                                }
+                                if self.is_flat_ground(qx, qy) {
+                                    continue;
+                                }
+                                if !local_active && card_diff < 1.35 {
+                                    let mx = (ix + qx) / 2;
+                                    let my = (iy + qy) / 2;
+                                    let mi = self.idx(mx, my);
+                                    if (self.depth[mi] - z).abs() * inv_z < 0.075 {
+                                        let vm = self.mv[mi];
+                                        let mid_lin = [0.5 * (v[0] + vq[0]), 0.5 * (v[1] + vq[1])];
+                                        if len2(sub2(vm, mid_lin)) < diff * 0.26 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let vql = self.mv[self.idx(qx - 2, qy)];
+                                let vqr = self.mv[self.idx(qx + 2, qy)];
+                                if len2(sub2(vqr, vql)) < 1.8 {
+                                    body_shear = body_shear.max(smoothstep(shear_thr, shear_thr + 3.8, diff));
+                                    if body_shear >= 0.95 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    out[p] = curl_score.max(jump_score).max(spread_score).max(body_shear).clamp(0.0, 1.0);
+                }
+            }
+            out
+        }
+    }
+
     #[test]
     fn wheel_stabilizer_shader_compiles_cleanly() {
         use windows::core::s;
         let bytecode = crate::host::compile(SOURCE, s!("main"), s!("cs_5_1"))
             .unwrap_or_else(|e| panic!("wheel_stabilizer shader failed to compile: {e}"));
         assert!(bytecode.len() > 64);
+    }
+
+    #[test]
+    fn sim_sprinting_turning_character_has_zero_wheel_false_positives() {
+        // Reproduces snap_05 (Jason sprinting while orbiting camera, cam_rot=0.0315):
+        // previously 37,042 px (9.92%) of Jason's torso/arms/legs were falsely classified as spinning wheels!
+        let mut s = SimScene::new(240, 260);
+        // Background road at z=0.008 (far behind Jason), flat normal.
+        for i in 0..(s.w * s.h) {
+            s.depth[i] = 0.008;
+            s.mv[i] = [-28.0, -35.0];
+            s.normals[i] = [0.0, 0.0, 1.0];
+        }
+        // Jason silhouette: x=80..160, y=55..235 at z=0.085 (close to camera, depth jump vs ground >> 14%).
+        // Smooth turning + sprinting velocity ramp from head/shoulders (v=[-6, 0]) down to legs (v=[-14, 3]).
+        for y in 55..235 {
+            for x in 80..160 {
+                let t = (y - 55) as f32 / 180.0;
+                let idx = y * s.w + x;
+                s.depth[idx] = 0.085;
+                s.mv[idx] = [-6.0 - 8.0 * t, 3.0 * t];
+                // Gently curved torso/jacket normal (facing camera)
+                let nx = ((x as f32 - 120.0) / 55.0).clamp(-0.6, 0.6);
+                let ny = (1.0 - nx * nx).sqrt();
+                s.normals[idx] = [nx, ny, 0.10];
+            }
+        }
+        let chaos = s.run_detect();
+        let mut false_px = 0usize;
+        for y in 55..235 {
+            for x in 80..160 {
+                if chaos[y * s.w + x] > 0.12 {
+                    false_px += 1;
+                }
+            }
+        }
+        assert_eq!(false_px, 0, "sprinting/turning character must have 0 wheel false positives, got {false_px}");
+    }
+
+    #[test]
+    fn sim_passing_box_truck_rejects_flat_wall_and_detects_real_spinning_wheel() {
+        // Reproduces snap_12 (passing box truck with perspective MV gradient on cargo wall
+        // PLUS a real 32x32 spinning tire tucked under its rear wheel arch touching the road).
+        let mut s = SimScene::new(260, 240);
+        // Highway road touching the truck bottom at z=0.020
+        for y in 0..s.h {
+            for x in 0..s.w {
+                let idx = y * s.w + x;
+                s.depth[idx] = 0.020;
+                s.mv[idx] = [0.0, -55.0];
+                s.normals[idx] = [0.0, 0.0, 1.0];
+            }
+        }
+        // Tall box-truck cargo wall: x=40..210, y=55..175, flat vertical normal, smooth perspective MV ramp.
+        for y in 55..175 {
+            for x in 40..210 {
+                let t = (y - 55) as f32 / 120.0;
+                let idx = y * s.w + x;
+                s.depth[idx] = 0.020;
+                s.mv[idx] = [18.0 + 5.5 * t, -4.0 - 2.0 * t];
+                s.normals[idx] = [0.0, 1.0, 0.0]; // planar vertical cargo wall
+            }
+        }
+        // Real spinning rear wheel: center (125, 185), radius 16 (y=169..201), touching flat ground at y=201!
+        let (cx, cy, r) = (125.0_f32, 185.0_f32, 16.0_f32);
+        let body_v = [23.5_f32, -6.0_f32];
+        let omega = 1.65_f32; // rad/frame rotational spin (tangential speed ~26 px at outer tread)
+        for y in 169..=201 {
+            for x in 109..=141 {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r {
+                    let idx = y * s.w + x;
+                    s.depth[idx] = 0.020;
+                    // Rigid body MV + rotational tangential spin (-omega * dy, +omega * dx)
+                    s.mv[idx] = [body_v[0] - omega * dy, body_v[1] + omega * dx];
+                    // Curved sidewall / tread normal
+                    let nx = (dx / r).clamp(-0.9, 0.9);
+                    let nz = (-dy / r).clamp(-0.9, 0.9) * 0.5;
+                    let ny = (1.0 - nx * nx - nz * nz).max(0.05).sqrt();
+                    s.normals[idx] = [nx, ny, nz];
+                }
+            }
+        }
+
+        let chaos = s.run_detect();
+
+        // 1) Flat cargo box wall (above wheel arch y=62..160): MUST have 0 false positives!
+        let mut wall_false = 0usize;
+        for y in 62..160 {
+            for x in 48..202 {
+                if chaos[y * s.w + x] > 0.12 {
+                    wall_false += 1;
+                }
+            }
+        }
+        assert_eq!(wall_false, 0, "passing box-truck flat cargo wall must have 0 false positives, got {wall_false}");
+
+        // 2) Real spinning wheel interior (radius 3..14): MUST be strongly detected (>85%)!
+        let mut wheel_total = 0usize;
+        let mut wheel_hits = 0usize;
+        for y in 171..=199 {
+            for x in 111..=139 {
+                let dist = (((x as f32 - cx).powi(2)) + ((y as f32 - cy).powi(2))).sqrt();
+                if (3.0..=14.0).contains(&dist) {
+                    wheel_total += 1;
+                    if chaos[y * s.w + x] > 0.40 {
+                        wheel_hits += 1;
+                    }
+                }
+            }
+        }
+        let hit_rate = wheel_hits as f32 / wheel_total.max(1) as f32;
+        assert!(
+            hit_rate > 0.85,
+            "real spinning wheel detection rate too low: {:.1}% ({wheel_hits}/{wheel_total})",
+            hit_rate * 100.0
+        );
+
+        // 3) Flat highway asphalt outside the wheel: 0 false positives!
+        let mut road_false = 0usize;
+        for y in 205..235 {
+            for x in 20..240 {
+                if chaos[y * s.w + x] > 0.05 {
+                    road_false += 1;
+                }
+            }
+        }
+        assert_eq!(road_false, 0, "flat highway asphalt must have 0 false positives, got {road_false}");
     }
 }

@@ -438,18 +438,27 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// Processes runtime hotkeys (F7 first-person toggle) and updates input/frame-warp
-/// state on each poll. Graphics and control settings are configured via Dagger Launcher.
+/// Processes runtime hotkeys (F10 Frosted-Glass Control Center, F7 first-person
+/// toggle) and updates input/frame-warp state on each poll.
 fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+    let vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let menu_open = crate::settings::menu_poll(pad.buttons, &vks);
+
+    if menu_open {
+        mnk::MENU_OPEN.store(true, Ordering::Relaxed);
+        dagger_gpu::framewarp::set_menu_locked(true);
+        return (PadState::default(), Vec::new());
+    }
+
     static F7_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let f7_down = keys.iter().any(|k| k.virtual_key == 0x76);
+    let f7_down = vks.contains(&0x76);
     if f7_down && !F7_HELD.swap(true, Ordering::Relaxed) {
         crate::settings::toggle_first_person();
     } else if !f7_down {
         F7_HELD.store(false, Ordering::Relaxed);
     }
+    keys.retain(|key| key.virtual_key != 0x76 && key.virtual_key != 0x79);
     let has_keys = !keys.is_empty();
-    keys.retain(|key| key.virtual_key != 0x76);
     mnk::MENU_OPEN.store(false, Ordering::Relaxed);
     mnk::update_pad_cursor(pad.pressed(), has_keys);
     let holding = dagger_gpu::pipeline::holding_input();

@@ -5082,6 +5082,16 @@ impl State {
         stores
     }
 
+    fn note_hair_tables(&self, entries: &[(usize, u64)]) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_entries(entries, |at| {
+                let handle = first.checked_add(at)?;
+                self.heap_of(handle)?;
+                crate::descriptor::view(handle)
+            });
+        }
+    }
+
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
@@ -5122,6 +5132,9 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        if let Some(entries) = p.stages.first().map(|s| crate::hairtables::views(&s.shader.hash)).filter(|e| !e.is_empty()) {
+            self.note_hair_tables(entries);
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -5134,7 +5147,23 @@ impl State {
             crate::shadowfix::note(mask);
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let ([x, y, z], clamped) = crate::indirect::clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    pipeline = format_args!("{:#x}", self.pipeline),
+                    ?groups,
+                    clamped = ?[x, y, z],
+                    "dispatch: clamped runaway compute dispatch to prevent GPU hang"
+                );
+            });
+            if x == 0 || y == 0 || z == 0 {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -8123,6 +8152,11 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH
+            && let Some(entries) = p.stages.first().map(|s| crate::hairtables::views(&s.shader.hash)).filter(|e| !e.is_empty())
+        {
+            self.note_hair_tables(entries);
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8334,11 +8368,47 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            self.keep_water_surface(list, p);
         } else {
             self.note_gbuffer_draw();
             inc_drawn();
         }
         true
+    }
+
+    /// Right after an indirect dispatch of the title's water ray prepass
+    /// (`049459e0c78e0d50` | `11276d0c8bbe180a`): copies the validated render-res
+    /// water depth into `water_surface` before the title's alias pool reuses it.
+    fn keep_water_surface(&mut self, list: &HostList, p: &HostPipeline) {
+        if p.water_prepass
+            && crate::water_surface::wanted()
+            && let Some(bound) = self.water_prepass_bound()
+            && crate::water_surface::keep(list, bound)
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Reads the title's water surface normal/gloss (`table[1] + 72` dwords) and
+    /// water surface depth (`table[1] + 24` dwords) bound to its water ray prepass.
+    fn water_prepass_bound(&self) -> Option<crate::water_surface::Bound> {
+        let &Root::Table(table) = self.roots_ref(true).get(1)? else {
+            return None;
+        };
+        let read = |offset: u64| {
+            let view = crate::descriptor::view(table + offset * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            match view {
+                View::Shader(r, None) => Some(r),
+                View::Shader(r, Some(d))
+                    if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 =>
+                {
+                    Some(r)
+                }
+                _ => None,
+            }
+        };
+        Some(crate::water_surface::Bound { surface: read(72)?, depth: read(24)? })
     }
 }
 

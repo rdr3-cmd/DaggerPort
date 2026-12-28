@@ -835,19 +835,24 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let frame_num = crate::frame::current();
+    let pose = pose_of(camera.as_ref(), d.fov);
+    let before = held(&LAST_DISPATCH).replace((frame_num, pose));
+    let fg_reset = kept_reset(d.reset, before, frame_num, pose);
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
-        reset: d.reset,
+        reset: fg_reset,
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
         consumed: crate::framewarp::snapshot_consumed(),
     };
     if crate::framewarp::active() {
@@ -855,6 +860,68 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched<'_>) 
         crate::framewarp::publish_view(view, inputs.consumed);
     }
     pending_input(title_list, Some(inputs));
+}
+
+/// Camera pose `(position, forward, fov_rad)` for real-cut FG reset filtering (`ERROR890 #54`).
+type Pose = ([f64; 3], [f64; 3], f64);
+
+fn is_camera_cut(
+    prev_pos: [f64; 3],
+    cur_pos: [f64; 3],
+    prev_fwd: [f64; 3],
+    cur_fwd: [f64; 3],
+    prev_fov: f64,
+    cur_fov: f64,
+) -> bool {
+    let dx = cur_pos[0] - prev_pos[0];
+    let dy = cur_pos[1] - prev_pos[1];
+    let dz = cur_pos[2] - prev_pos[2];
+    if dx * dx + dy * dy + dz * dz > 25.0 * 25.0 {
+        return true;
+    }
+    let cos_angle = prev_fwd[0] * cur_fwd[0] + prev_fwd[1] * cur_fwd[1] + prev_fwd[2] * cur_fwd[2];
+    if cos_angle < 0.707 {
+        return true;
+    }
+    (cur_fov - prev_fov).abs() > 0.25 * prev_fov
+}
+
+/// Last upscaler dispatch frame and camera pose (`kept_reset` camera-cut guard).
+static LAST_DISPATCH: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Keeps frame generation history across non-cut title resets (only propagates `reset = true`
+/// when a real camera teleport > 25 m, turn > 45 deg, FOV jump > 25%, or skipped frame occurred).
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    let (Some((then, Some(a))), Some(b)) = (before, now) else {
+        return asked;
+    };
+    asked && (frame > then.saturating_add(1) || is_camera_cut(a.0, b.0, a.1, b.1, a.2, b.2))
+}
+
+fn pose_of(camera: Option<&Camera>, fov: f32) -> Option<Pose> {
+    let c = camera?;
+    let pos = [f64::from(c.matrix[3][0]), f64::from(c.matrix[3][1]), f64::from(c.matrix[3][2])];
+    let back = [f64::from(c.matrix[2][0]), f64::from(c.matrix[2][1]), f64::from(c.matrix[2][2])];
+    let len = (back[0] * back[0] + back[1] * back[1] + back[2] * back[2]).sqrt();
+    if !(len > 1e-6 && len.is_finite() && fov > 0.01 && fov < 3.1) {
+        return None;
+    }
+    let fwd = [-back[0] / len, -back[1] / len, -back[2] / len];
+    Some((pos, fwd, f64::from(fov)))
+}
+
+/// Relative FOV zoom factor `tan(prev_fov / 2) / tan(curr_fov / 2)` clamped to `[0.90, 1.10]`
+/// for acceleration/braking zoom-aware stationary shadow tracking in `interpolation_guard`.
+fn fov_zoom_of(earlier: Option<&View>, current: &View) -> f32 {
+    earlier.map_or(1.0_f32, |prev| {
+        let num = (prev.fov * 0.5).tan();
+        let den = (current.fov * 0.5).tan();
+        if num.is_finite() && den.is_finite() && den > 1e-4 {
+            (num / den).clamp(0.90, 1.10)
+        } else {
+            1.0
+        }
+    })
 }
 
 fn pending_input(title_list: This, inputs: Option<Inputs>) {
@@ -1758,10 +1825,11 @@ pub(crate) fn present(
                 if failure.is_none() {
                     crate::car_debug::capture_fg_before(&host.device, list, &frame, cam_rot);
                 }
+                let fov_zoom = fov_zoom_of(earlier_view.as_ref(), &view);
                 if failure.is_none() && generator == Generator::Fsr && each == 1
                     && inputs.depth_inverted && !inputs.vectors_at_output && !inputs.vectors_jittered
                 {
-                    interpolation.record(&host.device, list, &frame, cam_rot, inputs.copies.wheel_chaos.as_ref());
+                    interpolation.record(&host.device, list, &frame, cam_rot, fov_zoom, inputs.copies.wheel_chaos.as_ref());
                 }
                 if failure.is_none() {
                     crate::car_debug::capture_fg_after(&host.device, list, &frame);
@@ -2315,14 +2383,24 @@ fn steps(frame: Duration, blank: Duration) -> (u32, u32) {
 }
 
 /// Says, when they change, how long each picture is held, for the log.
+/// Logs the first 6 cadence changes (at 1 s debounce), then throttles to once
+/// every 30 s to avoid synchronous Present-thread log flushes during gameplay.
 fn said(steps: (u32, u32), frame: Duration, blank: Duration) {
-    static LAST: Mutex<Option<(Instant, (u32, u32))>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Instant, (u32, u32), u32)>> = Mutex::new(None);
     let mut last = held(&LAST);
-    let again = last.is_none_or(|(at, said)| said != steps && at.elapsed() >= Duration::from_secs(1));
+    let again = last.is_none_or(|(at, said, count)| {
+        let min_gap = if count < 6 {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(30)
+        };
+        said != steps && at.elapsed() >= min_gap
+    });
     if !again {
         return;
     }
-    *last = Some((Instant::now(), steps));
+    let next_count = last.map_or(1, |(_, _, c)| c.saturating_add(1));
+    *last = Some((Instant::now(), steps, next_count));
     tracing::info!(
         "frame generation: a generated picture stays on the screen for {} vertical blanks and the title's own for {} \
          (a blank {:.2} ms, the frame {:.1} ms)",
@@ -2405,7 +2483,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{Arc, COPY_SLOTS, CopySlot, Pose, copy_slot, kept_reset};
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
@@ -2418,5 +2496,27 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn kept_reset_preserves_fg_history_across_false_resets_and_triggers_on_real_cuts() {
+        let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
+        // Smooth highway driving (~2 m/frame): false title reset is suppressed -> keeps FG history!
+        assert!(!kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(2.0))));
+        // Not asked -> never reset.
+        assert!(!kept_reset(false, Some((10, Some(at(0.0)))), 11, Some(at(100.0))));
+        // Skipped frame (gap > 1): keep reset.
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 13, Some(at(1.0))));
+        // Camera teleport (> 25 m): real cut -> keep reset.
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(at(30.0))));
+        // Camera snap turn (> 45 deg, cos < 0.707): real cut -> keep reset.
+        let turned: Pose = ([0.0; 3], [0.8, 0.0, 0.6], 1.0);
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(turned)));
+        // Camera FOV cut (> 25%): real cut -> keep reset.
+        let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 1.3);
+        assert!(kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(zoomed)));
+        // Dynamic acceleration FOV zoom (+4%): NOT a cut -> preserves FG history!
+        let accel_fov: Pose = ([1.5, 0.0, 0.0], [0.0, 0.0, 1.0], 1.04);
+        assert!(!kept_reset(true, Some((10, Some(at(0.0)))), 11, Some(accel_fov)));
     }
 }

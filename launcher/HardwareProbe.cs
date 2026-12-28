@@ -573,15 +573,15 @@ namespace Dagger.Launcher
             if (hw.DxgiBudgetMb > 0)
             {
                 if (vram >= 15500) budget = hw.DxgiBudgetMb - 500;
-                else if (vram >= 11000) budget = hw.DxgiBudgetMb - 300;
-                else if (vram >= 9500) budget = hw.DxgiBudgetMb - 200;
-                else budget = hw.DxgiBudgetMb - 200; // keep 200 MB safety margin under Windows DXGI budget on <= 8 GB cards
+                else if (vram >= 11000) budget = hw.DxgiBudgetMb - 400;
+                else if (vram >= 9500) budget = hw.DxgiBudgetMb - 500;
+                else budget = hw.DxgiBudgetMb - 900; // keep ~900 MB headroom under DXGI budget on <= 8 GB cards without triggering false level-2 mip thinning
             }
             else
             {
                 if (vram >= 15500) budget = vram - 1400;
                 else if (vram >= 11000) budget = vram - 1200;
-                else budget = vram - 1050;
+                else budget = vram - 1800;
             }
             r.CardBudgetMb = Math.Max(3500, Math.Min(sliderTop, Round100(budget)));
             r.CompactVram = vram >= 11000 ? "0" : (vram >= 9500 ? "default" : "1");

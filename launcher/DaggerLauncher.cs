@@ -310,7 +310,7 @@ namespace Dagger.Launcher
             brandRow.Children.Add(new DaggerMark { Width = 28, Height = 44, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
             var brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             brandText.Children.Add(new TextBlock { Text = "GTA Vi", FontSize = 26, FontWeight = FontWeights.Black, Foreground = B("Text"), FontFamily = new FontFamily("Segoe UI Black"), Margin = new Thickness(0, -2, 0, 0) });
-            brandText.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  v2.2", FontSize = 10, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(1, 1, 0, 0) });
+            brandText.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  v2.3", FontSize = 10, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(1, 1, 0, 0) });
             brandRow.Children.Add(brandText);
             brand.Children.Add(brandRow);
             sp.Children.Add(brand);
@@ -695,7 +695,7 @@ namespace Dagger.Launcher
             edge.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#8B2BE2"), 1));
             hg.Children.Add(new Border { Height = 3, VerticalAlignment = VerticalAlignment.Bottom, Background = edge });
             var hs = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(34, 0, 34, 26) };
-            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.2", Foreground = B("Accent"), FontSize = 11.5, FontWeight = FontWeights.Bold });
+            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.3", Foreground = B("Accent"), FontSize = 11.5, FontWeight = FontWeights.Bold });
             var title = new TextBlock { Text = "GTA Vi", Foreground = Brushes.White, FontSize = 58, FontWeight = FontWeights.Black, Margin = new Thickness(0, 2, 0, 8) };
             title.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = (Color)ColorConverter.ConvertFromString("#FF3FA4"), BlurRadius = 28, ShadowDepth = 0, Opacity = 0.85 };
             hs.Children.Add(title);
@@ -1869,7 +1869,7 @@ namespace Dagger.Launcher
                 settings.Set("frame_rate", rec.FrameRate);
                 settings.Set("desired_fps", rec.FrameRate);
                 settings.Set("sync_interval", "1");
-                settings.Set("reflex", "off");
+                settings.Set("reflex", hwInfo.IsNvidiaRtx ? "boost" : "default");
                 settings.Set("display_mode", "borderless");
 
                 settings.Set("texture_detail", rec.TextureDetail);
@@ -1891,22 +1891,32 @@ namespace Dagger.Launcher
                 settings.Set("max_tex_upgrades_per_frame", rec.MaxTexUpgrades);
                 settings.Set("world_height_shadow_quality", rec.WorldHeightShadowQuality);
 
-                // Series X 8 GB high-FPS tuning: preserves 100% native BVH, tessellation,
-                // volumetrics, GI, water, hair, and crisp distant LODs while trimming high-cost
-                // fixed-overhead passes (`ssro`, `pom`, `tree_tessellation`, `grass/tinted shadows`).
+                // Series X 8 GB high-FPS + full-fidelity tuning: keeps native Series X
+                // skin SSS, backlit alpha transmission, mirrors, POM, tinted/grass/particle
+                // shadows, and ultra volumetrics while eliminating above-Series-X GPU stalls
+                // (`volumetrics_lighting_quality=high`, `reflection_quality=medium`, `lens_flares=1`)
+                // and enabling Reflex Boost + 60 Hz simulation clock for lowest turning latency.
                 if (rec.ConsoleProfile == "series-x" && hwInfo.VramMb < 10000)
                 {
+                    settings.Set("frame_rate", "60");
+                    settings.Set("desired_fps", "60");
+                    settings.Set("crowd_density", "85%");
+                    settings.Set("traffic_density", "85%");
+                    settings.Set("small_cull_threshold", "0.5");
                     settings.Set("manual_mip_bias", "-0.5");
                     settings.Set("ssro_sample_count", "2");
-                    settings.Set("reflection_quality", "high");
-                    settings.Set("mirror_quality", "medium");
+                    settings.Set("reflection_quality", "medium");
+                    settings.Set("mirror_quality", "high");
                     settings.Set("volumetrics_quality", "ultra");
-                    settings.Set("volumetrics_lighting_quality", "ultra");
+                    settings.Set("volumetrics_lighting_quality", "medium");
                     settings.Set("volumetrics_raymarch_resolution_unclamped", "off");
-                    settings.Set("lens_flares_screen_res_div_exponent", "0");
+                    settings.Set("lens_flares_screen_res_div_exponent", "1");
                     settings.Set("pom_quality", "medium");
-                    settings.Set("shadow_grass_shadows", "low");
-                    settings.Set("shadow_alpha_tinted_shadows", "off");
+                    settings.Set("subsurface_scatter_quality", "high");
+                    settings.Set("alpha_transmission", "high");
+                    settings.Set("shadow_grass_shadows", "medium");
+                    settings.Set("shadow_alpha_tinted_shadows", "on");
+                    settings.Set("shadow_particle_shadows", "off");
                     settings.Set("tree_tessellation_enabled", "off");
                 }
 
@@ -2321,6 +2331,9 @@ namespace Dagger.Launcher
             var psi = new ProcessStartInfo(Paths.Exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(Paths.Exe) };
             psi.EnvironmentVariables["DAGGER_DATA_DIR"] = Paths.Data;
             psi.EnvironmentVariables["DAGGER_CACHE_DIR"] = Paths.Cache;
+            string rootMods = Paths.P("mods");
+            if (Directory.Exists(rootMods) && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DAGGER_MODS_DIR")))
+                psi.EnvironmentVariables["DAGGER_MODS_DIR"] = rootMods;
             string compact = launcher.Get("compact_vram", "default");
             if (compact == "0" || compact == "1") psi.EnvironmentVariables["DAGGER_COMPACT_VRAM"] = compact;
             if (launcher.Get("direct_heap", "default") == "0") psi.EnvironmentVariables["DAGGER_HEAP_DIRECT"] = "0";
@@ -2332,6 +2345,11 @@ namespace Dagger.Launcher
             psi.EnvironmentVariables["DAGGER_SHADER_REPLACE"] = (launcher.Get("shader_set", "default") != "fast" && Directory.Exists(stable)) ? stable : Paths.Replace;
             // Smart alias-pool sharing is governed by cardmem::share_pool() (< 10 GiB GPUs on,
             // with Focus RGBA8 & partial cross-format pairs isolated inside poolheap.rs).
+            // On <= 18 GB RAM PCs, keep a 64 MB committed arena pool in pager.rs
+            // (saves 192 MB vs 256 MB default while cutting ~90% of VirtualFree/VirtualAlloc PFN churn).
+            if (hwInfo != null && hwInfo.RamGb > 0 && hwInfo.RamGb <= 18
+                && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DAGGER_ARENA_KEEP")))
+                psi.EnvironmentVariables["DAGGER_ARENA_KEEP"] = "64";
             // No "Compiling pipelines" banner in the picture: the launcher shows that work instead.
             psi.EnvironmentVariables["DAGGER_HIDE_PIPELINE_BANNER"] = "1";
             return psi;
@@ -2799,11 +2817,11 @@ namespace Dagger.Launcher
                 if (long.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture, out bVal))
                 {
                     long reserve = mfgWantedPre
-                        ? (ultraResPre ? 1850 : (highResPre ? 1600 : 1400))
-                        : (lsOn ? (highResPre ? 900 : 650) : 950);
+                        ? (ultraResPre ? 2000 : (highResPre ? 1600 : 1400))
+                        : (lsOn ? (highResPre ? 900 : 650) : 1050);
                     long maxCap = mfgWantedPre
-                        ? (ultraResPre ? 5150 : (highResPre ? 5400 : 5500))
-                        : (lsOn ? (highResPre ? 5900 : 6150) : 5950);
+                        ? (ultraResPre ? 5000 : (highResPre ? 5400 : 5500))
+                        : (lsOn ? (highResPre ? 5900 : 6150) : 5850);
                     long fgCap = Math.Max(4800, Math.Min(bVal - reserve, maxCap));
                     if (fgCap < bVal) budget = fgCap.ToString(CultureInfo.InvariantCulture);
                 }
@@ -2922,7 +2940,7 @@ namespace Dagger.Launcher
                     // Frame times, hitches and captures work without per-list query readbacks.
                     string timing = launcher.Get("gpu_timings", "default");
                     if (timing == "1" || timing == "0") psi.EnvironmentVariables["DAGGER_CARD_TIMES"] = timing;
-                    psi.EnvironmentVariables["DAGGER_HITCH_MS"] = "45";
+                    psi.EnvironmentVariables["DAGGER_HITCH_MS"] = "100";
                     psi.EnvironmentVariables["DAGGER_CAPTURE_FULLRES"] = "1";
                 }
                 psi.RedirectStandardOutput = logOn; psi.RedirectStandardError = logOn; psi.CreateNoWindow = true;

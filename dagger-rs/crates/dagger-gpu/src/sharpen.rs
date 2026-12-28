@@ -782,7 +782,9 @@ pub(crate) fn record_from(
         flags: u32::from(dynamic_vibrance()) | (u32::from(guard.is_some()) << 1),
         render_width: guard.as_ref().map_or(1, |g| g.render[0]),
         render_height: guard.as_ref().map_or(1, |g| g.render[1]),
-        shadow_lift: if hdr { shadow_lift() } else { 0.0 },
+        // When SVGF is active, depth+albedo-aware night shadow recovery runs inside SVGF Pass 1
+        // (leaving 2 AM sky and pure-black tires untouched). Keep sharpen.rs fallback only if SVGF is off.
+        shadow_lift: if hdr && !crate::svgf::enabled() { shadow_lift() } else { 0.0 },
         jitter: guard.as_ref().map_or([0.0; 2], |g| g.jitter),
     };
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };

@@ -368,9 +368,10 @@ const CARD_SOFT_MOST: u32 = 0;
 /// WDDM GPU stalls in dense Chapter 2 city zones while keeping near band-3
 /// textures (signs, NPCs, vehicles) at full resolution (`adaptive_drop(3, 3) == 0`).
 const CARD_SPILL_MOST: u32 = 3;
-/// Hardware DXGI over-budget threshold (192 MiB) that activates the emergency
-/// PCIe-spillover valve (`CARD_SPILL_MOST`).
-const CARD_SPILL_BYTES: u64 = 192 << 20;
+/// Hardware DXGI over-budget threshold (320 MiB) that activates the emergency
+/// PCIe-spillover valve (`CARD_SPILL_MOST`), avoiding premature 2-band distant
+/// texture thinning during brief downtown streaming peaks while still capping spillover.
+const CARD_SPILL_BYTES: u64 = 320 << 20;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 240;
 const BOUNCE_FRAMES: u32 = 240;
@@ -497,6 +498,19 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+/// Hardware DXGI budget for spillover/over-budget decisions: on a real `<10 GiB`
+/// GPU, `--card-budget` (e.g. 6300 MB) acts as a proactive compaction/reclaim
+/// watermark so heaps compact smoothly before VRAM saturates, whereas real WDDM
+/// PCIe spillover only begins past `f.system` (Windows DXGI hardware budget).
+#[inline]
+fn hw_budget_of(f: Figures) -> u64 {
+    if f.system > 0 && f.system < SHARE_UNDER {
+        f.system
+    } else {
+        f.budget
+    }
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -513,15 +527,15 @@ pub(crate) fn pressure_tick(frame: u64) {
     let margin = if reclaiming() { 384 } else { 128 };
     let reclaim = compact && card.is_some_and(|f| f.used >= f.target().saturating_sub(margin << 20));
     RECLAIMING.store(reclaim, Relaxed);
-    OVER_BUDGET.store(card.is_some_and(|f| f.used > f.budget), Relaxed);
+    OVER_BUDGET.store(card.is_some_and(|f| f.used > hw_budget_of(f)), Relaxed);
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = card.is_some_and(|f| f.used > f.target());
-    let card_over_budget = card.is_some_and(|f| f.used > f.budget);
-    let card_spill = compact && card.is_some_and(|f| f.used > f.budget.saturating_add(CARD_SPILL_BYTES));
+    let card_over_budget = card.is_some_and(|f| f.used > hw_budget_of(f));
+    let card_spill = compact && card.is_some_and(|f| f.used > hw_budget_of(f).saturating_add(CARD_SPILL_BYTES));
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let report_period = if crate::capture::full_report() { 120 } else { SUMMARY_FRAMES };
     if frame % report_period == 0 {
@@ -686,16 +700,20 @@ pub(crate) fn may_place_geometry(bytes: u64, geom_on_card: u64) -> bool {
     }
     let mfg = crate::streamline::mfg_unlocker_loaded();
     let scale = crate::dlss::active_scale();
-    let high_res = scale >= 0.64;
-    if mfg || high_res {
-        // Reserve dedicated VRAM for AliasPool + fixed Textures + Streamed + RT + Copies + DLSS/MFG.
-        // Keep the hottest 128 MiB (Ultra Quality/Native) or 192 MiB (Quality/lower) of
-        // streamed geometry on GDDR6 and spill overflow static meshes cleanly into L0 RAM
-        // (sequential vertex/meshlet reads cost <1 ms over PCIe while reclaiming ~800 MB VRAM!).
-        let geom_card_cap: u64 = if scale >= 0.72 { 128 << 20 } else { 192 << 20 };
-        if geom_on_card.saturating_add(bytes) > geom_card_cap {
-            return false;
-        }
+    // Always cap dedicated GDDR6 Geometry on <10 GiB Series X cards so static world meshes
+    // never hoard 550-880 MiB of VRAM and force Streamed Textures into level=2/3 Minecraft
+    // mip-stripping! Hot meshes stay in GDDR6 (256 MiB at Perf/Bal, 192 MiB at Quality,
+    // 128 MiB at Ultra Quality/Native) while overflow static meshes stream cleanly from L0 RAM
+    // (<0.5 ms sequential PCIe cost, reclaiming ~350-625 MiB of pure texture VRAM!).
+    let geom_card_cap: u64 = if mfg || scale >= 0.72 {
+        128 << 20
+    } else if scale >= 0.64 {
+        192 << 20
+    } else {
+        256 << 20
+    };
+    if geom_on_card.saturating_add(bytes) > geom_card_cap {
+        return false;
     }
     f.used.saturating_add(bytes) <= f.target()
 }

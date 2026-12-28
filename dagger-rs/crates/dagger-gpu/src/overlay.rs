@@ -16,6 +16,7 @@
 //! uploaded by its own worker, so a present only records the copy.
 
 mod font;
+mod glass;
 pub mod perf;
 
 use std::sync::{Mutex, OnceLock};
@@ -45,6 +46,8 @@ pub enum Band {
     Plain,
     /// The panel's title row.
     Title,
+    /// A segmented glass navigation tab bar (`items` evenly spaced, `active` highlighted).
+    Tabs { items: Vec<String>, active: usize },
     /// The row the cursor is on.
     Selected,
     /// A thin row with a line across.
@@ -180,8 +183,11 @@ const GLYPH_H: u32 = 18;
 /// Rows' heights before scaling, and the panel's margin.
 const ROW_H: u32 = 26;
 const TITLE_H: u32 = 34;
+const TABS_H: u32 = 38;
 const RULE_H: u32 = 12;
 const MARGIN: u32 = 20;
+const GLASS_PAD: u32 = 24;
+const GLASS_RADIUS: u32 = 18;
 
 /// How a panel is drawn: the scale of its pixels, and its spacing before
 /// scaling.
@@ -201,6 +207,11 @@ impl Look {
     /// The settings menu's, at a whole scale.
     fn menu(scale: u32) -> Look {
         Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+    }
+
+    /// The frosted-glass F10 Control Center look: generous modern spacing, no hard outer box border.
+    fn glass(scale: f32) -> Look {
+        Look { scale, margin: 26, row: 28, border: false }
     }
 
     /// The corner and top banner panels: closer set, with a crisp launcher card border.
@@ -483,7 +494,8 @@ fn tone(t: Tone) -> [u8; 3] {
 
 fn row_height(band: &Band, look: &Look) -> u32 {
     match band {
-        Band::Title => TITLE_H,
+        Band::Title => if look.border { TITLE_H } else { 42 },
+        Band::Tabs { .. } => TABS_H,
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
@@ -494,7 +506,11 @@ fn row_height(band: &Band, look: &Look) -> u32 {
 /// Where the first row starts before scaling: a title row sits directly
 /// below the top accent bar, any other a margin below it.
 fn top(panel: &Panel, look: &Look) -> u32 {
-    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 4 } else { look.margin }
+    if panel.rows.first().is_some_and(|r| r.band == Band::Title) {
+        if look.border { 4 } else { 10 }
+    } else {
+        look.margin
+    }
 }
 
 /// The panel's size in pixels before scaling.
@@ -504,8 +520,7 @@ fn size(panel: &Panel, look: &Look) -> (u32, u32) {
     (width, height)
 }
 
-/// The largest whole scale at which the menu's panel fits the output, from
-/// one for each 1080 rows of it; 0 if it does not fit at 1.
+/// The largest whole scale at which the menu's panel fits the output (opaque fallback).
 fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     let (w, h) = size(panel, &Look::menu(1));
     let mut s = (height / 1080).max(1);
@@ -513,6 +528,27 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
         s -= 1;
     }
     s
+}
+
+/// Fractional scale for the frosted-glass F10 Control Center so it looks crisp and
+/// spacious on 1080p, 1440p, 3440x1440 ultrawide, and 4K displays alike.
+fn glass_look(panel: &Panel, width: u32, height: u32) -> Option<(Look, u32, u32)> {
+    let base = Look::glass(1.0);
+    let (w, h) = size(panel, &base);
+    let total_w = (w + 2 * GLASS_PAD) as f32;
+    let total_h = (h + 2 * GLASS_PAD) as f32;
+    let max_fit = ((width as f32 * 0.90) / total_w).min((height as f32 * 0.90) / total_h);
+    if max_fit < 0.55 {
+        return None;
+    }
+    let ideal = (height as f32 / 1120.0).clamp(0.75, 2.0).min(max_fit);
+    let q = ((ideal * 8.0).floor() / 8.0).clamp(0.5, 2.5);
+    let look = Look::glass(q);
+    let pad_px = look.px(GLASS_PAD).max(12);
+    let radius_px = look.px(GLASS_RADIUS).max(10);
+    let full_w = look.px(w) + 2 * pad_px;
+    let full_h = look.px(h) + 2 * pad_px;
+    (full_w <= width && full_h <= height).then_some((look, pad_px, radius_px))
 }
 
 /// Draws the vector DaggerPort blade emblem inside `[bx0..bx0+bw, by0..by0+bh]`.
@@ -708,6 +744,25 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     let by = y0 + y1.saturating_sub(y0).saturating_sub(bh) / 2;
                     emblem_box = Some((bx, by, bw, bh));
                 }
+            }
+            Band::Tabs { items, active } => {
+                let left = px(look.margin);
+                let right = width.saturating_sub(left);
+                canvas.fill(left, y0 + px(4), right, y1.saturating_sub(px(4)), p.surface);
+                if !items.is_empty() {
+                    let seg_w = (right.saturating_sub(left)) / items.len() as u32;
+                    let ax0 = left + (*active as u32) * seg_w;
+                    let ax1 = (ax0 + seg_w).min(right);
+                    canvas.fill_hgrad(ax0, y0 + px(4), ax1, y1.saturating_sub(px(4)), p.selected_band(), blend(p.surface, alt, 0.2));
+                    let col_step = u32::from(panel.columns) / items.len() as u32;
+                    for (idx, item) in items.iter().enumerate() {
+                        let col = idx as u32 * col_step + col_step.saturating_sub(item.len() as u32) / 2;
+                        let c = if idx == *active { p.fg } else { p.fg_muted };
+                        texts.push((col, y + rh.saturating_sub(GLYPH_H) / 2, 1, idx == *active, item.as_str(), c));
+                    }
+                }
+                y += rh;
+                continue;
             }
             Band::Selected => {
                 let left = px(look.margin.saturating_sub(6));
@@ -923,6 +978,684 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
 }
 
+/// An alpha-composited RGBA UI layer drawn over the live frosted-glass GPU backdrop.
+pub(crate) struct PictureRgba {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<[u8; 4]>,
+}
+
+/// Anti-aliased SDF rounded-rectangle & translucent glass vector UI canvas.
+struct RgbaCanvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<[u8; 4]>,
+}
+
+fn sdf_round_box(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let hx = ((x1 - x0) * 0.5).max(0.5);
+    let hy = ((y1 - y0) * 0.5).max(0.5);
+    let rad = r.min(hx).min(hy).max(0.0);
+    let qx = (px - cx).abs() - hx + rad;
+    let qy = (py - cy).abs() - hy + rad;
+    let out = qx.max(0.0).hypot(qy.max(0.0));
+    let inside = qx.max(qy).min(0.0);
+    out + inside - rad
+}
+
+impl RgbaCanvas {
+    fn new(width: u32, height: u32) -> Self {
+        Self { width, height, pixels: vec![[0, 0, 0, 0]; (width * height) as usize] }
+    }
+
+    #[inline]
+    fn blend_pixel(&mut self, x: u32, y: u32, rgb: [u8; 3], alpha: f32) {
+        if x >= self.width || y >= self.height || alpha <= 0.001 {
+            return;
+        }
+        let fa = alpha.clamp(0.0, 1.0);
+        let at = (y * self.width + x) as usize;
+        let dst = self.pixels[at];
+        let da = f32::from(dst[3]) / 255.0;
+        let out_a = fa + da * (1.0 - fa);
+        if out_a <= 1e-5 {
+            return;
+        }
+        let inv = 1.0 / out_a;
+        let da_rem = da * (1.0 - fa);
+        let r = ((f32::from(rgb[0]) * fa + f32::from(dst[0]) * da_rem) * inv).round().clamp(0.0, 255.0) as u8;
+        let g = ((f32::from(rgb[1]) * fa + f32::from(dst[1]) * da_rem) * inv).round().clamp(0.0, 255.0) as u8;
+        let b = ((f32::from(rgb[2]) * fa + f32::from(dst[2]) * da_rem) * inv).round().clamp(0.0, 255.0) as u8;
+        let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        self.pixels[at] = [r, g, b, a];
+    }
+
+    fn fill_round_hgrad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        left_c: [u8; 3],
+        right_c: [u8; 3],
+        alpha: f32,
+    ) {
+        let ix0 = (x0.floor() as i32 - 1).max(0) as u32;
+        let iy0 = (y0.floor() as i32 - 1).max(0) as u32;
+        let ix1 = (x1.ceil() as u32 + 2).min(self.width);
+        let iy1 = (y1.ceil() as u32 + 2).min(self.height);
+        let span = (x1 - x0).max(1.0);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let d = sdf_round_box(px, py, x0, y0, x1, y1, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    let t = ((px - x0) / span).clamp(0.0, 1.0);
+                    self.blend_pixel(x, y, blend(left_c, right_c, t), cov * alpha);
+                }
+            }
+        }
+    }
+
+    fn fill_round_vgrad(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        top_c: [u8; 3],
+        bot_c: [u8; 3],
+        alpha_top: f32,
+        alpha_bot: f32,
+    ) {
+        let ix0 = (x0.floor() as i32 - 1).max(0) as u32;
+        let iy0 = (y0.floor() as i32 - 1).max(0) as u32;
+        let ix1 = (x1.ceil() as u32 + 2).min(self.width);
+        let iy1 = (y1.ceil() as u32 + 2).min(self.height);
+        let span = (y1 - y0).max(1.0);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let t = ((py - y0) / span).clamp(0.0, 1.0);
+            let col = blend(top_c, bot_c, t);
+            let a = alpha_top + (alpha_bot - alpha_top) * t;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let d = sdf_round_box(px, py, x0, y0, x1, y1, r);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    self.blend_pixel(x, y, col, cov * a);
+                }
+            }
+        }
+    }
+
+    fn stroke_round_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        r: f32,
+        thickness: f32,
+        top_c: [u8; 3],
+        bot_c: [u8; 3],
+        alpha_top: f32,
+        alpha_bot: f32,
+    ) {
+        let ix0 = (x0.floor() as i32 - 2).max(0) as u32;
+        let iy0 = (y0.floor() as i32 - 2).max(0) as u32;
+        let ix1 = (x1.ceil() as u32 + 3).min(self.width);
+        let iy1 = (y1.ceil() as u32 + 3).min(self.height);
+        let span_y = (y1 - y0).max(1.0);
+        let half_t = (thickness * 0.5).max(0.5);
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            let ty = ((py - y0) / span_y).clamp(0.0, 1.0);
+            let col = blend(top_c, bot_c, ty);
+            let a = alpha_top + (alpha_bot - alpha_top) * ty;
+            for x in ix0..ix1 {
+                let px = x as f32 + 0.5;
+                let d = sdf_round_box(px, py, x0, y0, x1, y1, r);
+                let dist = (d + half_t).abs() - half_t;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    self.blend_pixel(x, y, col, cov * a);
+                }
+            }
+        }
+    }
+
+    /// Feathered horizontal luminous glass hairline divider.
+    fn fill_feathered_rule(&mut self, x0: u32, x1: u32, y: u32, h: u32, left_c: [u8; 3], right_c: [u8; 3], peak_a: f32) {
+        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
+        let span = x1.saturating_sub(x0);
+        if span < 4 {
+            return;
+        }
+        let denom = (span - 1) as f32;
+        for py in y..(y + h.max(1)).min(self.height) {
+            for px in x0..x1 {
+                let t = (px - x0) as f32 / denom;
+                let feather = (t * 6.0).min(1.0).min(((1.0 - t) * 6.0).min(1.0));
+                let col = blend(left_c, right_c, t);
+                self.blend_pixel(px, py, col, peak_a * feather);
+            }
+        }
+    }
+
+    fn draw_text_at(
+        &mut self,
+        x0_px: u32,
+        y0_px: u32,
+        cell_w: u32,
+        cell_h: u32,
+        max_x: u32,
+        bold: bool,
+        text: &str,
+        colour: [u8; 3],
+        shadow: bool,
+        scale: f32,
+    ) {
+        let em_px = ((cell_h as f32) * 0.90).round() as u32;
+        let tt_face = font::truetype_face(em_px, bold);
+        let cell_baseline = (cell_h as i32 * 14) / 18;
+        let shadow_off = (scale.round() as i32).max(1);
+
+        for (i, c) in text.chars().enumerate() {
+            let cx0 = x0_px + i as u32 * cell_w;
+            if cx0 + cell_w > max_x {
+                break;
+            }
+            if c == ' ' {
+                continue;
+            }
+            if let Some(rg) = tt_face.as_deref().and_then(|f| f.get(c)) {
+                let pad_x = (cell_w as i32 - rg.cell_inc_x) / 2;
+                let dx0 = cx0 as i32 + pad_x + rg.origin_x;
+                let dy0 = y0_px as i32 + cell_baseline - rg.origin_y;
+                let gw = rg.width as usize;
+                if shadow {
+                    for gy in 0..rg.height as usize {
+                        let py = dy0 + gy as i32 + shadow_off;
+                        if py < 0 || py as u32 >= self.height {
+                            continue;
+                        }
+                        let src_row = gy * gw;
+                        for gx in 0..gw {
+                            let cov = rg.alpha[src_row + gx];
+                            if cov == 0 {
+                                continue;
+                            }
+                            let px_x = dx0 + gx as i32;
+                            if px_x < 0 || px_x as u32 >= self.width {
+                                continue;
+                            }
+                            let alpha = (f32::from(cov.min(64)) / 64.0).powf(0.85) * 0.42;
+                            self.blend_pixel(px_x as u32, py as u32, [0x03, 0x05, 0x0a], alpha);
+                        }
+                    }
+                }
+                for gy in 0..rg.height as usize {
+                    let py = dy0 + gy as i32;
+                    if py < 0 || py as u32 >= self.height {
+                        continue;
+                    }
+                    let src_row = gy * gw;
+                    for gx in 0..gw {
+                        let cov = rg.alpha[src_row + gx];
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px_x = dx0 + gx as i32;
+                        if px_x < 0 || px_x as u32 >= self.width {
+                            continue;
+                        }
+                        let alpha = (f32::from(cov.min(64)) / 64.0).powf(0.84);
+                        self.blend_pixel(px_x as u32, py as u32, colour, alpha);
+                    }
+                }
+                continue;
+            }
+            // Fallback pixel glyph.
+            let glyph = font::glyph(c);
+            let k = scale.max(0.5);
+            let gx0 = cx0 + (scale.round() as u32);
+            let gx1 = (gx0 + ((glyph[0].len() as f32) * k).round() as u32).min(self.width);
+            let gy1 = (y0_px + cell_h).min(self.height);
+            for y in y0_px..gy1 {
+                let (v0, v1) = ((y - y0_px) as f32 / k, (y + 1 - y0_px) as f32 / k);
+                for x in gx0..gx1 {
+                    let (u0, u1) = ((x - gx0) as f32 / k, (x + 1 - gx0) as f32 / k);
+                    let mut cover = 0.0f32;
+                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+                            if glyph[gy][gx] {
+                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                            }
+                        }
+                    }
+                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+                    if cover > 0.0 {
+                        self.blend_pixel(x, y, colour, cover);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws the frosted-glass DaggerPort blade emblem with rounded glass capsule & luminous rim.
+fn draw_dagger_emblem_rgba(
+    canvas: &mut RgbaCanvas,
+    bx0: u32,
+    by0: u32,
+    bw: u32,
+    bh: u32,
+    p: &OverlayPalette,
+) {
+    if bw < 8 || bh < 8 {
+        return;
+    }
+    let alt = p.accent_alt();
+    let rad = (bw.min(bh) as f32) * 0.28;
+    let (fx0, fy0, fx1, fy1) = (bx0 as f32, by0 as f32, (bx0 + bw) as f32, (by0 + bh) as f32);
+    canvas.fill_round_hgrad(fx0, fy0, fx1, fy1, rad, blend(p.surface, alt, 0.35), blend(p.surface, p.accent, 0.32), 0.72);
+    canvas.stroke_round_rect(fx0, fy0, fx1, fy1, rad, 1.2, [0xe6, 0xf6, 0xff], alt, 0.55, 0.28);
+
+    let blade_light = [0xf7, 0xfa, 0xff];
+    let blade_steel = [0xa8, 0xb6, 0xcf];
+    let grip_dark = [0x26, 0x2d, 0x3e];
+    let grip_hi = [0x47, 0x52, 0x6d];
+
+    for ly in 0..bh {
+        let py = by0 + ly;
+        let v = (ly as f32 + 0.5) / bh as f32 * 2.0 - 1.0;
+        for lx in 0..bw {
+            let px = bx0 + lx;
+            let u = (lx as f32 + 0.5) / bw as f32 * 2.0 - 1.0;
+            let mut hit: Option<[u8; 3]> = None;
+            if (-0.76..0.16).contains(&v) {
+                let half_w = if v < -0.22 {
+                    ((v + 0.76) / 0.54) * 0.25
+                } else {
+                    0.25 - ((v + 0.22) / 0.38) * 0.05
+                };
+                if u.abs() <= half_w {
+                    hit = Some(if u < 0.0 { blade_light } else { blade_steel });
+                }
+            }
+            if (0.16..0.32).contains(&v) && u.abs() <= 0.54 {
+                let t = ((u + 0.54) / 1.08).clamp(0.0, 1.0);
+                hit = Some(blend(p.accent, alt, t));
+            }
+            if (0.32..0.62).contains(&v) && u.abs() <= 0.12 {
+                hit = Some(if u < 0.0 { grip_hi } else { grip_dark });
+            }
+            if u.abs() + (v - 0.73).abs() <= 0.16 {
+                hit = Some(p.accent);
+            }
+            if let Some(col) = hit {
+                canvas.blend_pixel(px, py, col, 0.96);
+            }
+        }
+    }
+}
+
+/// Rasterizes `panel` as a modern frosted-glass (Glassmorphism / Apple VisionOS) RGBA UI layer
+/// with transparent backdrop (filled in real time by `glass::record_glass` GPU blur shader),
+/// rounded glass tab capsules, floating glowing selection bar, color-coded value pills,
+/// feathered specular dividers, and razor-sharp shadowed TrueType text.
+fn raster_glass(panel: &Panel, look: Look, pad_px: u32, radius_px: u32) -> PictureRgba {
+    let p = palette();
+    let alt = p.accent_alt();
+    let (w, h) = size(panel, &look);
+    let px = |v: u32| look.px(v);
+    let card_w = px(w).max(1);
+    let card_h = px(h).max(1);
+    let full_w = card_w + 2 * pad_px;
+    let full_h = card_h + 2 * pad_px;
+    let mut canvas = RgbaCanvas::new(full_w, full_h);
+
+    let ox = pad_px;
+    let oy = pad_px;
+    let cell_w = px(CELL_W).max(1);
+    let cell_h = px(GLYPH_H).max(1);
+    let max_text_x = ox + px(look.margin + u32::from(panel.columns) * CELL_W);
+
+    // Subtle top ambient glass luminosity gradient across the header region of the card.
+    let top_wash_h = px(84).min(card_h / 3);
+    canvas.fill_round_vgrad(
+        ox as f32 + 1.0,
+        oy as f32 + 1.0,
+        (ox + card_w) as f32 - 1.0,
+        (oy + top_wash_h) as f32,
+        (radius_px as f32 - 1.0).max(4.0),
+        [0xd8, 0xee, 0xff],
+        [0x80, 0xc8, 0xff],
+        0.075,
+        0.0,
+    );
+
+    let mut y = top(panel, &look);
+    let mut plain_zebra = 0u32;
+
+    for row in &panel.rows {
+        let rh = row_height(&row.band, &look);
+        let y0 = oy + px(y);
+        let y1 = oy + px(y + rh);
+        let content_l = ox + px(look.margin.saturating_sub(6));
+        let content_r = ox + card_w.saturating_sub(px(look.margin.saturating_sub(6)));
+
+        match &row.band {
+            Band::Title => {
+                // Soft cyan -> rose ambient aurora tint across the header bar.
+                canvas.fill_round_hgrad(
+                    (ox + px(14)) as f32,
+                    (y0 + px(2)) as f32,
+                    (ox + card_w.saturating_sub(px(14))) as f32,
+                    (y1.saturating_sub(px(4))) as f32,
+                    px(12) as f32,
+                    alt,
+                    p.accent,
+                    0.075,
+                );
+                // Vector DaggerPort frosted emblem when title leaves columns 0..3 open.
+                if row.spans.first().is_some_and(|s| s.column >= 3) {
+                    let bh = y1.saturating_sub(y0).saturating_sub(px(10)).max(14);
+                    let bw = bh.min(px(2 * CELL_W));
+                    let bx = ox + px(look.margin);
+                    let by = y0 + y1.saturating_sub(y0).saturating_sub(bh) / 2;
+                    draw_dagger_emblem_rgba(&mut canvas, bx, by, bw, bh, p);
+                }
+                // Right-aligned header pill badge (for span at column >= 40).
+                let text_y = oy + px(y + rh.saturating_sub(GLYPH_H) / 2);
+                for span in &row.spans {
+                    let sx = ox + px(look.margin + u32::from(span.column) * CELL_W);
+                    if span.column >= 40 && !span.text.is_empty() {
+                        let tw = span.text.chars().count() as u32 * cell_w;
+                        let px_pad = px(10).max(6);
+                        let py_pad = px(4).max(3);
+                        let bx0 = sx.saturating_sub(px_pad) as f32;
+                        let bx1 = (sx + tw + px_pad).min(content_r) as f32;
+                        let by0 = text_y.saturating_sub(py_pad) as f32;
+                        let by1 = (text_y + cell_h + py_pad) as f32;
+                        let br = ((by1 - by0) * 0.48).max(6.0);
+                        canvas.fill_round_hgrad(bx0, by0, bx1, by1, br, alt, p.accent, 0.16);
+                        canvas.stroke_round_rect(bx0, by0, bx1, by1, br, 1.1, [0xd8, 0xf8, 0xff], p.accent, 0.48, 0.25);
+                    }
+                    canvas.draw_text_at(
+                        sx,
+                        text_y,
+                        cell_w,
+                        cell_h,
+                        max_text_x,
+                        true,
+                        &span.text,
+                        tone(span.tone),
+                        true,
+                        look.scale,
+                    );
+                }
+                // Luminous feathered cyan -> rose accent hairline beneath the header.
+                canvas.fill_feathered_rule(
+                    ox + px(look.margin),
+                    ox + card_w.saturating_sub(px(look.margin)),
+                    y1.saturating_sub(px(1).max(1)),
+                    px(2).max(1),
+                    alt,
+                    p.accent,
+                    0.52,
+                );
+                y += rh;
+                continue;
+            }
+            Band::Tabs { items, active } => {
+                let track_l = content_l as f32;
+                let track_r = content_r as f32;
+                let track_t = (y0 + px(4)) as f32;
+                let track_b = (y1.saturating_sub(px(4))) as f32;
+                let track_r_rad = ((track_b - track_t) * 0.42).max(8.0);
+                // Recessed smoked glass segmented track.
+                canvas.fill_round_vgrad(
+                    track_l,
+                    track_t,
+                    track_r,
+                    track_b,
+                    track_r_rad,
+                    [0x04, 0x07, 0x10],
+                    [0x09, 0x0e, 0x1c],
+                    0.46,
+                    0.34,
+                );
+                canvas.stroke_round_rect(
+                    track_l,
+                    track_t,
+                    track_r,
+                    track_b,
+                    track_r_rad,
+                    1.0,
+                    [0x90, 0xb8, 0xe8],
+                    [0xff, 0xff, 0xff],
+                    0.12,
+                    0.22,
+                );
+
+                if !items.is_empty() {
+                    let count = items.len() as f32;
+                    let pad_in = (px(3).max(2)) as f32;
+                    let inner_w = (track_r - track_l - 2.0 * pad_in).max(1.0);
+                    let seg_w = inner_w / count;
+                    for (idx, item) in items.iter().enumerate() {
+                        let sx0 = track_l + pad_in + idx as f32 * seg_w;
+                        let sx1 = sx0 + seg_w;
+                        let is_act = idx == *active;
+                        if is_act {
+                            let sy0 = track_t + pad_in;
+                            let sy1 = track_b - pad_in;
+                            let pill_r = ((sy1 - sy0) * 0.42).max(6.0);
+                            // Frosted floating active glass capsule + top specular bevel + glowing cyan/rose underline.
+                            canvas.fill_round_hgrad(
+                                sx0 + 1.0,
+                                sy0,
+                                sx1 - 1.0,
+                                sy1,
+                                pill_r,
+                                blend(p.surface_hover, alt, 0.40),
+                                blend(p.surface_hover, p.accent, 0.36),
+                                0.72,
+                            );
+                            canvas.stroke_round_rect(
+                                sx0 + 1.0,
+                                sy0,
+                                sx1 - 1.0,
+                                sy1,
+                                pill_r,
+                                1.15,
+                                [0xe8, 0xf8, 0xff],
+                                alt,
+                                0.58,
+                                0.22,
+                            );
+                            // Glowing bottom indicator pill inside the active tab.
+                            let bar_w = (seg_w * 0.36).max(22.0);
+                            let bx0 = (sx0 + sx1 - bar_w) * 0.5;
+                            let bar_h = (px(2).max(2)) as f32;
+                            canvas.fill_round_hgrad(
+                                bx0,
+                                sy1 - bar_h - 1.0,
+                                bx0 + bar_w,
+                                sy1 - 1.0,
+                                bar_h * 0.5,
+                                alt,
+                                p.accent,
+                                0.92,
+                            );
+                        }
+                        let text_px_w = item.chars().count() as u32 * cell_w;
+                        let tx = ((sx0 + sx1) * 0.5 - text_px_w as f32 * 0.5).max(sx0 + 2.0) as u32;
+                        let ty = ((track_t + track_b) * 0.5 - cell_h as f32 * 0.5).round() as u32;
+                        let tc = if is_act { [0xff, 0xff, 0xff] } else { blend(p.fg_muted, p.fg, 0.15) };
+                        canvas.draw_text_at(tx, ty, cell_w, cell_h, sx1 as u32, is_act, item, tc, true, look.scale);
+                    }
+                }
+                y += rh;
+                continue;
+            }
+            Band::Rule => {
+                plain_zebra = 0;
+                let line_y = oy + px(y + rh / 2);
+                canvas.fill_feathered_rule(
+                    ox + px(look.margin),
+                    ox + card_w.saturating_sub(px(look.margin)),
+                    line_y,
+                    px(1).max(1),
+                    [0xd8, 0xec, 0xff],
+                    [0x80, 0xc8, 0xff],
+                    0.22,
+                );
+                y += rh;
+                continue;
+            }
+            Band::Selected => {
+                plain_zebra += 1;
+                let pad_y = (px(1).max(1)) as f32;
+                let rad = (px(9).max(6)) as f32;
+                let (rx0, ry0, rx1, ry1) = (content_l as f32, y0 as f32 + pad_y, content_r as f32, y1 as f32 - pad_y);
+                // Elevated frosted-glass selection capsule with cyan->rose luminous tint.
+                canvas.fill_round_hgrad(
+                    rx0,
+                    ry0,
+                    rx1,
+                    ry1,
+                    rad,
+                    blend(p.surface_hover, alt, 0.34),
+                    blend(p.surface_hover, p.accent, 0.28),
+                    0.62,
+                );
+                canvas.stroke_round_rect(
+                    rx0,
+                    ry0,
+                    rx1,
+                    ry1,
+                    rad,
+                    1.15,
+                    [0xd0, 0xf2, 0xff],
+                    blend(alt, p.accent, 0.5),
+                    0.48,
+                    0.22,
+                );
+                // Glowing rounded vertical accent indicator pill on the left edge.
+                let bar_w = (px(4).max(3)) as f32;
+                let bar_ins = (px(4).max(3)) as f32;
+                canvas.fill_round_vgrad(
+                    rx0 + bar_ins,
+                    ry0 + bar_ins,
+                    rx0 + bar_ins + bar_w,
+                    ry1 - bar_ins,
+                    bar_w * 0.5,
+                    alt,
+                    p.accent,
+                    0.96,
+                    0.92,
+                );
+            }
+            Band::Plain => {
+                plain_zebra += 1;
+                // Subtle alternating glass tint on option rows (those carrying a right-hand value span).
+                let is_option_row = row.spans.iter().any(|s| s.column >= 40);
+                if is_option_row && plain_zebra % 2 == 0 {
+                    let rad = (px(7).max(4)) as f32;
+                    canvas.fill_round_hgrad(
+                        content_l as f32,
+                        (y0 + 1) as f32,
+                        content_r as f32,
+                        (y1.saturating_sub(1)) as f32,
+                        rad,
+                        [0xff, 0xff, 0xff],
+                        [0xc8, 0xe4, 0xff],
+                        0.032,
+                    );
+                }
+            }
+            Band::Bars(_) | Band::Head | Band::Meter { .. } => {}
+        }
+
+        // Draw row spans + automatic rounded glass value pills for right-column option values!
+        let selected_row = row.band == Band::Selected;
+        let text_y = oy + px(y + rh.saturating_sub(GLYPH_H) / 2);
+        for span in &row.spans {
+            if span.text.is_empty() {
+                continue;
+            }
+            let sx = ox + px(look.margin + u32::from(span.column) * CELL_W);
+            let is_value_pill = span.column >= 40
+                && matches!(row.band, Band::Plain | Band::Selected)
+                && !span.text.starts_with('[');
+
+            if is_value_pill {
+                let tw = span.text.chars().count() as u32 * cell_w;
+                let pad_x = px(8).max(5);
+                let pad_y = px(3).max(2);
+                let bx0 = sx.saturating_sub(pad_x) as f32;
+                let bx1 = (sx + tw + pad_x).min(content_r.saturating_sub(px(4))) as f32;
+                let by0 = text_y.saturating_sub(pad_y) as f32;
+                let by1 = (text_y + cell_h + pad_y).min(y1.saturating_sub(1)) as f32;
+                let br = ((by1 - by0) * 0.46).max(5.0);
+                let (fill_c, rim_c, fill_a, rim_a) = match span.tone {
+                    Tone::Now => (p.ok, p.ok, if selected_row { 0.24 } else { 0.14 }, 0.48),
+                    Tone::Value => (alt, alt, if selected_row { 0.26 } else { 0.14 }, 0.50),
+                    Tone::Fixed | Tone::Later => (p.warn, p.warn, if selected_row { 0.24 } else { 0.14 }, 0.48),
+                    Tone::Rgb(c) => (c, c, 0.20, 0.45),
+                    _ => ([0xd8, 0xe8, 0xff], [0xd8, 0xe8, 0xff], if selected_row { 0.13 } else { 0.065 }, 0.22),
+                };
+                canvas.fill_round_hgrad(bx0, by0, bx1, by1, br, fill_c, blend(fill_c, [0x08, 0x0e, 0x1a], 0.35), fill_a);
+                canvas.stroke_round_rect(bx0, by0, bx1, by1, br, 1.0, [0xff, 0xff, 0xff], rim_c, rim_a * 0.75, rim_a);
+            }
+
+            let bold = selected_row || span.tone == Tone::Heading || (is_value_pill && span.tone != Tone::Dim);
+            let colour = if selected_row && span.tone == Tone::Text {
+                [0xff, 0xff, 0xff]
+            } else if is_value_pill && span.tone == Tone::Value {
+                blend(alt, [0xff, 0xff, 0xff], 0.45)
+            } else {
+                tone(span.tone)
+            };
+            canvas.draw_text_at(sx, text_y, cell_w, cell_h, max_text_x, bold, &span.text, colour, true, look.scale);
+        }
+
+        y += rh;
+    }
+
+    PictureRgba { width: full_w, height: full_h, pixels: canvas.pixels }
+}
+
+/// Fetches and rasterizes the frosted-glass RGBA UI layer for `Place::Middle` only when changed.
+fn picture_glass(
+    drawn: u64,
+    width: u32,
+    height: u32,
+) -> Option<(u64, PictureRgba, u32, u32, f32)> {
+    let (number, panel) = {
+        let slot = SLOTS[Place::Middle as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+        let (number, panel) = slot.as_ref()?;
+        if *number == drawn {
+            return None;
+        }
+        (*number, panel.clone())
+    };
+    let (look, pad_px, radius_px) = glass_look(&panel, width, height)?;
+    let pic = raster_glass(&panel, look, pad_px, radius_px);
+    let blur_px = (15.0 * look.scale).clamp(8.0, 26.0);
+    Some((number, pic, pad_px, radius_px, blur_px))
+}
+
 /// How a back buffer's texel is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
@@ -1034,7 +1767,10 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, perf, picture, raster, scale, size};
+    use super::{
+        Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, glass, perf, picture, picture_glass, raster, scale,
+        size,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -1155,6 +1891,19 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<ID3D12Resource> {
+        if place == Place::Middle {
+            let drawn = glass::drawn_number(width, height, format);
+            let (number, updated, pad_px, radius_px, blur_px) = match picture_glass(drawn, width, height) {
+                Some((n, pic, pad, rad, blur)) => (n, Some(pic), pad as f32, rad as f32, blur),
+                None => (drawn, None, 0.0, 0.0, 0.0),
+            };
+            if let Some(res) = glass::record_glass(
+                host, list, back, format, width, height, number, updated, pad_px, radius_px, blur_px,
+            ) {
+                return Some(res);
+            }
+            // Fall back cleanly to opaque copy if the glass shader/PSO is unavailable.
+        }
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn((width, height, format))?;
             return record_prepared(list, back, width, height, place, &ready);
@@ -1239,5 +1988,51 @@ mod theme_tests {
         assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
         assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
         assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
+    }
+
+    #[test]
+    fn glass_raster_draws_tabs_selection_and_value_pills() {
+        use super::{Band, Look, Panel, Row, Span, Tone, raster_glass};
+        let panel = Panel {
+            columns: 76,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        Span { column: 3, text: "DAGGERPORT".into(), tone: Tone::Heading },
+                        Span { column: 60, text: "F10  CONTROL".into(), tone: Tone::Value },
+                    ],
+                },
+                Row {
+                    band: Band::Tabs {
+                        items: vec!["Display".into(), "Graphics".into(), "World".into(), "Advanced".into()],
+                        active: 1,
+                    },
+                    spans: vec![],
+                },
+                Row { band: Band::Rule, spans: vec![] },
+                Row {
+                    band: Band::Selected,
+                    spans: vec![
+                        Span { column: 2, text: "Upscaler".into(), tone: Tone::Text },
+                        Span { column: 50, text: "<  dlss  >".into(), tone: Tone::Now },
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![
+                        Span { column: 2, text: "Frame generation".into(), tone: Tone::Text },
+                        Span { column: 52, text: "2x".into(), tone: Tone::Value },
+                    ],
+                },
+            ],
+        };
+        let pic = raster_glass(&panel, Look::glass(1.0), 24, 18);
+        assert!(pic.width > 900 && pic.height > 180);
+        // Outer shadow pad corner must remain fully transparent so GPU backdrop blur shows cleanly.
+        assert_eq!(pic.pixels[0][3], 0);
+        // Interior UI pixels must contain visible alpha-blended tabs, pills, and glyphs.
+        let visible = pic.pixels.iter().filter(|p| p[3] > 20).count();
+        assert!(visible > 20_000, "expected rich glass UI coverage, got {visible}");
     }
 }

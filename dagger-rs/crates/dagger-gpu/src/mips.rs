@@ -1818,7 +1818,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == dagger_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let three_d = layout.desc.dimension == dagger_formats::texture::Dimension::Tex3d;
+    let slices = if three_d { 1 } else { layout.slices };
     let missing = missing_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
@@ -1876,6 +1877,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 });
             }
         }
+    }
+    // Preserve an already-complete texture (and any 3D texture) instead of
+    // overwriting it with an incomplete mip upload that missed a level or slice.
+    if (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
+        return;
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));

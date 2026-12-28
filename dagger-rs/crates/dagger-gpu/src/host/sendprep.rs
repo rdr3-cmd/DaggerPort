@@ -675,13 +675,13 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     });
 }
 
-/// The interval's line every 5 s; called at each call with the switch on.
+/// The interval's line every 30 s (skipped when no split occurred); called at each call with the switch on.
 fn line_due() {
     static LINE_MS: AtomicU64 = AtomicU64::new(0);
     static SHOWN: Mutex<([u64; N], u64, u64)> = Mutex::new(([0; N], 0, 0));
     let now = super::now_ms();
     let last = LINE_MS.load(Relaxed);
-    if now < last + 5_000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+    if now < last + 30_000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
     let total: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
@@ -694,7 +694,9 @@ fn line_due() {
         *shown = (total, frame, now.max(1));
         (d, frame.saturating_sub(since).max(1) as f64, secs)
     };
-    say(&d, frames, &format!("last {secs:.0} s"));
+    if d[SPLIT] > 0 {
+        say(&d, frames, &format!("last {secs:.0} s"));
+    }
 }
 
 fn say(d: &[u64; N], frames: f64, when: &str) {

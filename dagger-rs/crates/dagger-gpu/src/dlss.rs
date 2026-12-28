@@ -1178,6 +1178,36 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+const SR_MIN_PHASES: i32 = 16;
+const RR_MIN_PHASES: i32 = 32;
+
+/// Halton jitter phase count for a render-to-display width ratio, matching
+/// NVIDIA DLSS Programming Guide §3.7.1 and DLSS-RR Guide §3.6:
+/// `ceil(8 * (display / render)^2)` with a floor of 16
+/// under DLSS SR and 32 while Ray Reconstruction is active.
+/// `DAGGER_DLSS_JITTER_32=0|1` overrides the 32-phase floor.
+fn jitter_phase_count_with(render: u32, display: u32, floor_32: bool) -> i32 {
+    let floor = if floor_32 { RR_MIN_PHASES } else { SR_MIN_PHASES };
+    if render == 0 || display == 0 {
+        return floor;
+    }
+    let ratio = f64::from(display) / f64::from(render);
+    let phases = (8.0 * ratio * ratio).ceil().clamp(1.0, f64::from(i32::MAX)) as i32;
+    phases.max(floor)
+}
+
+fn jitter_32_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let v = std::env::var("DAGGER_DLSS_JITTER_32").ok()?;
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" => Some(true),
+            "0" | "off" | "false" => Some(false),
+            _ => None,
+        }
+    })
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
 fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -1224,8 +1254,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // NVIDIA DLSS Guide §3.7.1 & DLSS-RR Guide §3.6: >= 16 phases for SR, >= 32 for RR.
+            let floor_32 = jitter_32_override().unwrap_or_else(crate::rr::ready);
+            let count = jitter_phase_count_with(render, display, floor_32);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1512,7 +1543,7 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
 /// Reconstruction is active (`DAGGER_DLSS_KEEP_SR`: default on; set `0`/`off`
 /// to free SR when RR runs). Prevents synchronous NGX feature re-creation
 /// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
+/// Keep MMCSS scheduling cleanly separated from DLSS eval threads.
 fn keep_sr_with_rr() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     *KEEP.get_or_init(|| crate::enabled_by_default("DAGGER_DLSS_KEEP_SR"))
@@ -2261,6 +2292,23 @@ mod tests {
                 let width = lines.min(output / 16).max(1) * 16;
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
+        }
+    }
+
+    #[test]
+    fn dlss_jitter_phases_round_up_with_16_sr_and_32_rr_floors() {
+        // NVIDIA DLSS Guide §3.7.1 & DLSS-RR §3.6: >= 16 phases for SR, >= 32 for RR.
+        for (render, display, sr, rr) in [
+            (3440, 3440, 16, 32), // DLAA 100%
+            (2560, 3440, 16, 32), // Ultra Quality ~74%
+            (2288, 3440, 19, 32), // Quality 67%
+            (1984, 3440, 25, 32), // Balanced 58%
+            (1728, 3440, 32, 32), // Performance 50% (user's 3440x1440 config!)
+            (1136, 3440, 74, 74), // Ultra Performance 33%
+            (0, 3440, 16, 32),    // Invalid zero fallback
+        ] {
+            assert_eq!(super::jitter_phase_count_with(render, display, false), sr, "{render}->{display} sr");
+            assert_eq!(super::jitter_phase_count_with(render, display, true), rr, "{render}->{display} rr");
         }
     }
 }

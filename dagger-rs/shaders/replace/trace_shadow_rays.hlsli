@@ -26,6 +26,18 @@
 // The names are the decompile's numbers of 07c9's translation, its descriptor-heap
 // arrays put back as ResourceDescriptorHeap (README "Descriptors").
 
+// One Wave32 group publishes one atlas entry per tile. The lane that chose
+// the entry also wrote the tile table. Read its register directly instead of
+// relying on other lanes seeing an unsynchronised groupshared store.
+uint shadow_rays_tile_entry(uint entry, uint leader)
+{
+    // An earlier return can leave a tile without its writer. Never read an
+    // inactive lane. Values below 256 tell the store path to skip the atlas.
+    bool live = (WaveActiveBallot(true).x & (1u << leader)) != 0u;
+    uint value = WaveReadLaneAt(entry, live ? leader : WaveGetLaneIndex());
+    return live ? value : 0u;
+}
+
 struct BindlessCBV_1_1_1
 {
     float4 _m0[4096];
@@ -116,9 +128,7 @@ struct ShadowRaysHit
     uint cap;
 };
 
-// Vector loads and cached view shifts by ZerefDragnee1l (daggercity/dagger #3765), via recompdev/dagger
-// 94e3ef88. The four adaptive or reduced-rate callers also use Hoernchen's pre-branch ballots
-// (daggercity/dagger #3958) so DXC cannot split the allocation mask across the two branch arms.
+// Vector loads, cached view shifts, and pre-branch ballots keep DXC from splitting the allocation mask across branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
 uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)

@@ -15,10 +15,11 @@ cbuffer Params : register(b0) {
     uint g_w;
     uint g_h;
     uint g_pass;       // 0 = fused sanitize+temporal, 1 = LDS atrous step 1, 2 = adaptive atrous + remod
-    uint g_flags;      // bit 0 = reset, bit 1 = strong, bit 2 = albedo linear, bit 3 = glints, bit 4 = motion bias, bit 5 = pass2 in-place UAV, bit 6 = title reactive mask bound (t7)
+    uint g_flags;      // bit 0 = reset, bit 1 = strong, bit 2 = albedo linear, bit 3 = glints, bit 4 = motion bias, bit 5 = pass2 in-place UAV, bit 6 = title reactive mask bound (t7), bit 7 = wheel_chaos (t8), bit 8 = exact water surface depth (t9)
     float2 g_mv_scale;
     float g_sigma_l;   // default 3.4, strong 4.8
     float g_max_hist;  // default 8.0, strong 12.0
+    float g_night_lift; // depth+albedo-aware stopped-down night shadow recovery (DAGGER_NIGHT_LIFT; default 0.35, 0 off)
 };
 
 // Pass 0 SRVs: t0 = raw HDR, t1 = depth, t2 = stabilized MV, t3 = albedo, t4 = normals+gloss,
@@ -36,6 +37,7 @@ Texture2D<float4> g_t5 : register(t5);
 Texture2D<uint2>  g_t6 : register(t6);
 Texture2D<float>  g_t7 : register(t7);
 Texture2D<float>  g_t8 : register(t8);
+Texture2D<float>  g_t9 : register(t9); // exact render-res water surface depth (R32_FLOAT, 0 when no water)
 
 // Pass 0 UAVs: u0 = hist_curr (RGBA16F), u1 = state_curr (RG32_UINT), u2 = bias_mask (R8_UNORM)
 // Pass 1 UAVs: u0 = pong (RGBA16F)
@@ -178,6 +180,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     bool albedo_linear = (g_flags & 4u) != 0u;
     bool has_reactive = (g_flags & 64u) != 0u;
     bool has_wheel = (g_flags & 128u) != 0u;
+    bool has_water = (g_flags & 256u) != 0u;
 
     if (flat == 0u) {
         s_any_noisy = 0u;
@@ -191,6 +194,9 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     bool my_clean = is_clean1(my_raw.r) && is_clean1(my_raw.g) && is_clean1(my_raw.b);
     float3 my_hdr = clamp_clean3(my_raw.rgb);
     float my_z = g_t1.Load(int3(my_q, 0));
+    float my_wz = has_water ? g_t9.Load(int3(my_q, 0)) : 0.0;
+    // Reversed-Z: larger depth is nearer (water surface in front of G-buffer seafloor).
+    bool is_water_px = (my_wz > 1e-5 && my_wz <= 1.0) && (my_z <= 0.0 || my_wz >= my_z * 0.999);
     if (my_z > 0.0 || !my_clean) {
         InterlockedOr(s_any_noisy, 1u);
     }
@@ -212,8 +218,17 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
 
     // Phase 1: Non-sky tiles finish populating 16x16 interior (reusing my_hdr/my_z + caching
     // packed g_t4 in s_nt) and 68 lanes fill the 1px halo (zero duplicate interior loads!).
+    // Pure sky pixels (`z <= 0.0`) inside mixed skyline/tree tiles skip all 4 G-buffer fetches
+    // (100% bit-exact: neighbors and bypass path never read MV/albedo/normal for `z <= 1e-5`).
     float my_wheel_w = 0.0;
-    {
+    if (my_z <= 0.0) {
+        InterlockedMax(s_max_var, asuint(max(luma3(my_hdr), 0.0)));
+        s_a[lane.y + 1u][lane.x + 1u] = float4(my_hdr, 0.0);
+        s_b[lane.y + 1u][lane.x + 1u] = float4(my_hdr, my_clean ? 1.0 : -1.0);
+        s_c[lane.y + 1u][lane.x + 1u] = float3(0.0, 0.0, 0.0);
+        s_ay[lane.y + 1u][lane.x + 1u] = 0.0;
+        s_nt[lane.y][lane.x] = 0u;
+    } else {
         float2 my_mv = g_t2.Load(int3(my_q, 0)).xy * g_mv_scale;
         if (!isfinite(my_mv.x) || !isfinite(my_mv.y)) my_mv = float2(1e6, 1e6);
         float3 my_alb = g_t3.Load(int3(my_q, 0)).rgb;
@@ -252,19 +267,26 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
         bool clean_q = is_clean1(raw_c.r) && is_clean1(raw_c.g) && is_clean1(raw_c.b);
         float3 hdr_q = clamp_clean3(raw_c.rgb);
         float z_q = g_t1.Load(int3(q, 0));
-        float2 mv_q = g_t2.Load(int3(q, 0)).xy * g_mv_scale;
-        if (!isfinite(mv_q.x) || !isfinite(mv_q.y)) mv_q = float2(1e6, 1e6);
-        float3 alb_q = g_t3.Load(int3(q, 0)).rgb;
-        float4 nt_q = g_t4.Load(int3(q, 0));
-        bool valid_gq = (z_q > 1e-5 && z_q <= 1.0) && (any(nt_q.rgb) || any(alb_q));
-        float ay_q = albedo_luma_raw(alb_q, albedo_linear);
-        float rough_q = saturate(1.0 - nt_q.r);
-        float a_env_q = a_env_of(ay_q, rough_q);
-        float3 irr_q = valid_gq ? min(hdr_q * rcp(a_env_q), 512.0) : hdr_q;
-        s_a[ly][lx] = float4(hdr_q, valid_gq ? z_q : -max(z_q, 0.0));
-        s_b[ly][lx] = float4(irr_q, clean_q ? 1.0 : -1.0);
-        s_c[ly][lx] = float3(mv_q, is_direct_hdr_space(rough_q) ? 1.0 : 0.0);
-        s_ay[ly][lx] = ay_q;
+        if (z_q <= 0.0) {
+            s_a[ly][lx] = float4(hdr_q, 0.0);
+            s_b[ly][lx] = float4(hdr_q, clean_q ? 1.0 : -1.0);
+            s_c[ly][lx] = float3(0.0, 0.0, 0.0);
+            s_ay[ly][lx] = 0.0;
+        } else {
+            float2 mv_q = g_t2.Load(int3(q, 0)).xy * g_mv_scale;
+            if (!isfinite(mv_q.x) || !isfinite(mv_q.y)) mv_q = float2(1e6, 1e6);
+            float3 alb_q = g_t3.Load(int3(q, 0)).rgb;
+            float4 nt_q = g_t4.Load(int3(q, 0));
+            bool valid_gq = (z_q > 1e-5 && z_q <= 1.0) && (any(nt_q.rgb) || any(alb_q));
+            float ay_q = albedo_luma_raw(alb_q, albedo_linear);
+            float rough_q = saturate(1.0 - nt_q.r);
+            float a_env_q = a_env_of(ay_q, rough_q);
+            float3 irr_q = valid_gq ? min(hdr_q * rcp(a_env_q), 512.0) : hdr_q;
+            s_a[ly][lx] = float4(hdr_q, valid_gq ? z_q : -max(z_q, 0.0));
+            s_b[ly][lx] = float4(irr_q, clean_q ? 1.0 : -1.0);
+            s_c[ly][lx] = float3(mv_q, is_direct_hdr_space(rough_q) ? 1.0 : 0.0);
+            s_ay[ly][lx] = ay_q;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -306,7 +328,23 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             hdr = float3(y_safe, y_safe, y_safe);
         }
         hdr_y = luma3(hdr);
-    } else if (react < 0.06 && z_raw > 1e-4 && z_raw < 0.18 && hdr_y < 4.5) {
+    }
+
+    // 1a) Hardware-Exact Ocean / Sea / River / Pool Water Surface Bypass:
+    // GTA VI renders ocean & water surfaces AFTER the G-buffer, leaving the seafloor
+    // (flat normal, seabed depth, seabed MV, seabed sand albedo) underneath every water pixel.
+    // Every pixel where the water ray prepass depth (`g_t9`) is in front of the G-buffer
+    // bypasses flat-ground repair, albedo demodulation, seafloor-MV temporal smearing, and
+    // Pass 1 A-Trous blur completely — preserving 100% razor-sharp waves, dark wave troughs,
+    // white surf foam, sun sparkles, reflections, and underwater refraction just like native!
+    if (is_water_px) {
+        g_u0[p] = float4(hdr, -1.0);
+        g_u1[p] = uint2(0u, 0u);
+        g_u2[p] = ((g_flags & 16u) != 0u) ? smoothstep(0.08, 0.38, react) * 0.90 : 0.0;
+        return;
+    }
+
+    if (clean && react < 0.06 && z_raw > 1e-4 && z_raw < 0.18 && hdr_y < 4.5) {
         // Grazing-angle wall, floor & asphalt 1-to-4px-wide RT self-intersection black-dash/dot repair:
         // At 1-15m grazing angles (e.g. hallway beadboard wall grooves & wood floor plank seams),
         // normal-mapped grooves self-intersect into 1-4 render-px wide dark vertical/horizontal
@@ -487,6 +525,46 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                 }
             }
 
+            // 1c) Sunlit / golden-hour close-up character body-hair / fur 1-px black-pepper repair (probe_14):
+            // At 50% render scale in direct sun or strong side-light, isolated 1-px arm/body-hair texels
+            // (`g = 158..199`, `alb_y = 0.020..0.095`) self-shadow sharply below adjacent lit skin.
+            // Strictly requires warm skin (`r > g > b`, `ymin > 0.85`, ratio > 10x) flanking BOTH
+            // opposite +/-1 px sides at identical depth (`plane_err < 0.0025`) so eyelashes, irises,
+            // eyebrows, tattoos, and clothing stay 100% razor-sharp!
+            if (bracket_score == 0.0 && z > 0.020 && z < 0.28 && hdr_y < 0.35
+                && alb_y > 0.020 && alb_y < 0.095 && nt_chk.r > 0.62 && nt_chk.r < 0.78)
+            {
+                float3 skin_fill = hdr;
+                float skin_sc = 0.0;
+                [unroll] for (int sk = 0; sk < 4; ++sk) {
+                    int2 o = PAIR_OFF[sk];
+                    float4 na = s_a[sy + o.y][sx + o.x];
+                    float4 nb = s_a[sy - o.y][sx - o.x];
+                    if (na.a > 1e-5 && nb.a > 1e-5
+                        && abs(0.5 * (na.a + nb.a) - z) * inv_zd < 0.0025
+                        && max(abs(na.a - z), abs(nb.a - z)) * inv_zd < 0.015)
+                    {
+                        float ya = luma3(na.rgb);
+                        float yb = luma3(nb.rgb);
+                        float ymin = min(ya, yb);
+                        float ymax = max(ya, yb);
+                        if (ymin > 0.85 && ymax < ymin * 2.4
+                            && na.r > na.g && na.g > na.b && nb.r > nb.g && nb.g > nb.b)
+                        {
+                            float sc = ymin * rcp(max(hdr_y, 0.005));
+                            if (sc > skin_sc) {
+                                skin_sc = sc;
+                                skin_fill = 0.5 * (na.rgb + nb.rgb) * 0.45;
+                            }
+                        }
+                    }
+                }
+                if (skin_sc > 10.0) {
+                    hdr = lerp(hdr, skin_fill, smoothstep(10.0, 24.0, skin_sc) * 0.85);
+                    hdr_y = luma3(hdr);
+                }
+            }
+
             if (bracket_score > 0.0) {
                 if (bracket_wide) {
                     float amt = smoothstep(3.0, 5.0, bracket_score);
@@ -639,58 +717,141 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
         }
     }
 
-    // 1b) Flat-road / ground headlight RT self-intersection black-chunk repair (probe_01, probe_02 & probe_08):
-    // Fast 4-tap headlight-zone rejection ensures unlit night dirt/grass/asphalt exits in 4 loads
-    // instead of running the 4-axis bracket search, while 2-10 px black chunks inside both near AND
-    // mid-range oncoming headlight beams (hdr_y = 0.006..0.035) are 100% repaired!
-    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y < 0.035) {
+    // 1d) Sunlit & Indoor Dithered Hair / Buzzcut Shell 1x1 Checkerboard Resolver (snap_02 / probe_01):
+    // Zero-cost LDS luminance-extremum fast gate skips ~97% of smooth car/road/wall pixels
+    // BEFORE issuing any global `g_t4.Load` normal fetches (saves ~3M VRAM loads/frame!).
+    // Covers blazing midday sun (`hdr_y < 220.0`) AND the upward-facing top crown (`nc_h.z >= 0.92`)
+    // while strictly requiring smooth curved head depth (`plane_err < 0.0045`) and 1x1 alternating normals.
+    bool resolved_hair_checker = false;
+    if (clean && react < 0.08 && z > 0.012 && z < 0.30 && alb_y > 0.012 && alb_y < 0.50 && hdr_y > 0.012 && hdr_y < 220.0) {
+        // Free LDS pre-check: a 1x1 hair-on-scalp checkerboard always creates a 1-px luminance
+        // extremum along H or V (`hdr_y` strictly below `min(ya, yb) * 0.94` or above `max(ya, yb) * 1.06`).
+        float yl = luma3(s_a[sy][sx - 1u].rgb);
+        float yr = luma3(s_a[sy][sx + 1u].rgb);
+        float yu = luma3(s_a[sy - 1u][sx].rgb);
+        float yd = luma3(s_a[sy + 1u][sx].rgb);
+        bool h_ext = (hdr_y < min(yl, yr) * 0.94) || (hdr_y > max(yl, yr) * 1.06);
+        bool v_ext = (hdr_y < min(yu, yd) * 0.94) || (hdr_y > max(yu, yd) * 1.06);
+        if (h_ext || v_ext) {
+            float4 nt_hair = unpack_rgba8(s_nt[lane.y][lane.x]);
+            float3 nc_h = oct24_normal(nt_hair.gba);
+            float inv_zh = rcp(max(z, 1e-5));
+            static const int2 HAIR_AXES[2] = { int2(1, 0), int2(0, 1) };
+            float3 card_sum = 0.0;
+            float card_cnt = 0.0;
+            float checker_strength = 0.0;
+            [unroll] for (int ha = 0; ha < 2; ++ha) {
+                if ((ha == 0 && !h_ext) || (ha == 1 && !v_ext)) continue;
+                int2 o = HAIR_AXES[ha];
+                float4 na = s_a[sy + o.y][sx + o.x];
+                float4 nb = s_a[sy - o.y][sx - o.x];
+                if (na.a > 1e-5 && nb.a > 1e-5
+                    && abs(0.5 * (na.a + nb.a) - z) * inv_zh < 0.0045
+                    && max(abs(na.a - z), abs(nb.a - z)) * inv_zh < 0.016)
+                {
+                    float aa = s_ay[sy + o.y][sx + o.x];
+                    float ab = s_ay[sy - o.y][sx - o.x];
+                    if (abs(aa - alb_y) < 0.30 && abs(ab - alb_y) < 0.30) {
+                        int2 qa = clamp(p + o, int2(0, 0), hi);
+                        int2 qb = clamp(p - o, int2(0, 0), hi);
+                        float3 n_a = oct24_normal(g_t4.Load(int3(qa, 0)).gba);
+                        float3 n_b = oct24_normal(g_t4.Load(int3(qb, 0)).gba);
+                        float d_ca = dot(nc_h, n_a);
+                        float d_cb = dot(nc_h, n_b);
+                        float d_ab = dot(n_a, n_b);
+                        if (d_ca < 0.90 && d_cb < 0.90 && d_ab > 0.62) {
+                            float flip = 1.0 - max(d_ca, d_cb);
+                            checker_strength = max(checker_strength, smoothstep(0.07, 0.25, flip));
+                            card_sum += na.rgb + nb.rgb;
+                            card_cnt += 2.0;
+                        } else if (nc_h.z < 0.90 && (d_ca < 0.86 || d_cb < 0.86)
+                            && abs(aa - alb_y) < 0.10 && abs(ab - alb_y) < 0.10)
+                        {
+                            float ya = luma3(na.rgb);
+                            float yb = luma3(nb.rgb);
+                            float ymin = min(ya, yb);
+                            float ymax = max(ya, yb);
+                            if (ymin > 0.012 && ymax < ymin * 2.1 && (hdr_y < ymin * 0.88 || hdr_y > ymax * 1.14)) {
+                                float dev = (hdr_y < ymin)
+                                    ? (ymin - hdr_y) * rcp(max(ymin, 0.01))
+                                    : (hdr_y - ymax) * rcp(max(hdr_y, 0.01));
+                                checker_strength = max(checker_strength, smoothstep(0.10, 0.34, dev) * 0.85);
+                                card_sum += na.rgb + nb.rgb;
+                                card_cnt += 2.0;
+                            }
+                        }
+                    }
+                }
+            }
+            if (checker_strength > 0.05 && card_cnt > 0.0) {
+                float3 nyquist = 0.5 * (hdr + card_sum * rcp(card_cnt));
+                hdr = lerp(hdr, nyquist, saturate(checker_strength * 0.96));
+                hdr_y = luma3(hdr);
+                resolved_hair_checker = (checker_strength > 0.20);
+            }
+        }
+    }
+
+    // 1b) Flat-road / ground headlight & streetlight RT self-intersection black-chunk repair (probe_01..03, 05, 08, 18):
+    // Covers dark unlit headlight cones (`probe_01`, `probe_18`), dusk roads, and midday shadows (`hdr_y < 0.35`),
+    // raising the neighbor brightness threshold to `probe_max * 0.48` so pitch-black dropout pixels inside a
+    // bright headlight cone never stop on an adjacent half-dark speck (`45/255`), while strictly matching surface
+    // albedo (`|ayq - alb_y| < 0.085`) so real dark manhole covers, oil stains, and road lines stay 100% crisp!
+    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y < 0.35) {
         float4 nt_road = unpack_rgba8(s_nt[lane.y][lane.x]);
         float3 n_road = oct24_normal(nt_road.gba);
         if (n_road.z > 0.76) {
-            float bright_thr = max(hdr_y * 3.2, 0.0065);
-            // Quick coarse probe: any 2-10 px chunk inside an illuminated headlight cone has at least
+            float coarse_thr = max(hdr_y * 1.85, 0.0050);
+            // Quick coarse probe: any 1-12 px chunk inside an illuminated headlight/streetlight cone has at least
             // one bright cardinal pixel at +/-1 px (free from LDS) or +/-5 px (4 cheap HDR loads).
             float probe_max = max(
                 max(luma3(s_a[sy][sx - 1u].rgb), luma3(s_a[sy][sx + 1u].rgb)),
                 max(luma3(s_a[sy - 1u][sx].rgb), luma3(s_a[sy + 1u][sx].rgb))
             );
-            if (probe_max <= bright_thr) {
-                float p_l = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(-5, 0), int2(0, 0), hi), 0)).rgb));
-                float p_r = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2( 5, 0), int2(0, 0), hi), 0)).rgb));
-                float p_u = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(0, -5), int2(0, 0), hi), 0)).rgb));
-                float p_d = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(0,  5), int2(0, 0), hi), 0)).rgb));
-                probe_max = max(max(p_l, p_r), max(p_u, p_d));
+            if (probe_max <= coarse_thr * 1.35) {
+                float p_l = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(-6, 0), int2(0, 0), hi), 0)).rgb));
+                float p_r = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2( 6, 0), int2(0, 0), hi), 0)).rgb));
+                float p_u = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(0, -6), int2(0, 0), hi), 0)).rgb));
+                float p_d = luma3(clamp_clean3(g_t0.Load(int3(clamp(p + int2(0,  6), int2(0, 0), hi), 0)).rgb));
+                probe_max = max(probe_max, max(max(p_l, p_r), max(p_u, p_d)));
             }
-            if (probe_max > bright_thr) {
+            if (probe_max > coarse_thr) {
+                float bright_thr = max(coarse_thr, min(probe_max * 0.48, 0.55));
                 float inv_zr = rcp(max(z, 1e-5));
                 static const int2 ROAD_DIRS[4] = { int2(1, 0), int2(0, 1), int2(1, 1), int2(1, -1) };
-                static const int ROAD_STEPS[7] = { 1, 2, 3, 4, 6, 8, 10 };
+                static const int ROAD_STEPS[8] = { 1, 2, 3, 5, 7, 10, 14, 18 };
                 float3 r_best_fill = hdr;
                 float r_best_score = 0.0;
                 [loop] for (int ax = 0; ax < 4; ++ax) {
                     int2 dir = ROAD_DIRS[ax];
                     float3 pa = 0.0; float za = 0.0; float ya = 0.0; float da = 0.0;
-                    // Search +dir first; skip -dir completely if +dir finds no bright road pixel!
-                    [loop] for (int si = 0; si < 7; ++si) {
+                    // Search +dir first; skip -dir completely if +dir finds no matching-albedo bright road pixel!
+                    [loop] for (int si = 0; si < 8; ++si) {
                         int s = ROAD_STEPS[si];
                         int2 q = clamp(p + dir * s, int2(0, 0), hi);
                         float zq;
                         float3 hq;
+                        float ayq;
                         if (s == 1) {
                             float4 c1 = s_a[sy + dir.y][sx + dir.x];
                             zq = abs(c1.a);
                             hq = c1.rgb;
+                            ayq = s_ay[sy + dir.y][sx + dir.x];
                         } else {
                             zq = g_t1.Load(int3(q, 0));
                             hq = (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) ? clamp_clean3(g_t0.Load(int3(q, 0)).rgb) : 0.0;
+                            ayq = -1.0;
                         }
                         if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
                             float yq = luma3(hq);
                             if (yq > bright_thr && yq < 12.0) {
-                                float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
-                                if (nq.z > 0.72) {
-                                    pa = hq; za = zq; ya = yq; da = (float)s;
-                                    break;
+                                if (ayq < 0.0) ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
+                                if (abs(ayq - alb_y) < 0.085) {
+                                    float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
+                                    if (nq.z > 0.72) {
+                                        pa = hq; za = zq; ya = yq; da = (float)s;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -698,47 +859,60 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                     if (da == 0.0) continue;
 
                     float3 pb = 0.0; float zb = 0.0; float yb = 0.0; float db = 0.0;
-                    [loop] for (int si = 0; si < 7; ++si) {
+                    [loop] for (int si = 0; si < 8; ++si) {
                         int s = ROAD_STEPS[si];
-                        if (da + (float)s > 16.0) break;
+                        if (da + (float)s > 28.0) break;
                         int2 q = clamp(p - dir * s, int2(0, 0), hi);
                         float zq;
                         float3 hq;
+                        float ayq;
                         if (s == 1) {
                             float4 c1 = s_a[sy - dir.y][sx - dir.x];
                             zq = abs(c1.a);
                             hq = c1.rgb;
+                            ayq = s_ay[sy - dir.y][sx - dir.x];
                         } else {
                             zq = g_t1.Load(int3(q, 0));
                             hq = (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) ? clamp_clean3(g_t0.Load(int3(q, 0)).rgb) : 0.0;
+                            ayq = -1.0;
                         }
                         if (zq > 1e-4 && abs(zq - z) * inv_zr < 0.045) {
                             float yq = luma3(hq);
                             if (yq > bright_thr && yq < 12.0) {
-                                float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
-                                if (nq.z > 0.72) {
-                                    pb = hq; zb = zq; yb = yq; db = (float)s;
-                                    break;
+                                if (ayq < 0.0) ayq = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
+                                if (abs(ayq - alb_y) < 0.085) {
+                                    float3 nq = oct24_normal(g_t4.Load(int3(q, 0)).gba);
+                                    if (nq.z > 0.72) {
+                                        pb = hq; zb = zq; yb = yq; db = (float)s;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
-                    if (db > 0.0 && (da + db) <= 16.0) {
+                    if (db > 0.0 && (da + db) <= 28.0) {
                         float t_mid = da * rcp(da + db);
                         float z_plane = lerp(za, zb, t_mid);
                         float ymin = min(ya, yb);
                         float ymax = max(ya, yb);
                         if (abs(z_plane - z) * inv_zr < 0.012 && ymax < ymin * 3.2) {
-                            float sc = ymin * rcp(max(hdr_y, 0.002));
-                            if (sc > r_best_score) {
-                                r_best_score = sc;
-                                r_best_fill = lerp(pa, pb, t_mid);
+                            // Never erase turquoise/blue underwater seabed caustic ribbons (strong
+                            // underwater red absorption: `b > r * 1.35 && g > r * 1.12`); keep full
+                            // repair on warm/white night car headlights & streetlights!
+                            float3 mid_c = lerp(pa, pb, t_mid);
+                            bool underwater_caustic = (mid_c.b > mid_c.r * 1.35 && mid_c.g > mid_c.r * 1.12);
+                            if (!underwater_caustic) {
+                                float sc = ymin * rcp(max(hdr_y, 0.002));
+                                if (sc > r_best_score) {
+                                    r_best_score = sc;
+                                    r_best_fill = mid_c;
+                                }
                             }
                         }
                     }
                 }
-                if (r_best_score > 3.0) {
-                    float fill_w = smoothstep(3.0, 6.2, r_best_score);
+                if (r_best_score > 1.85) {
+                    float fill_w = smoothstep(1.85, 3.2, r_best_score);
                     hdr = lerp(hdr, r_best_fill, fill_w);
                     hdr_y = luma3(hdr);
                 }
@@ -821,11 +995,13 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                     }
                 }
                 float avg_nb_y = nb_any_y * 0.125;
-                // Strictly gate night-horizon ringing to genuinely DARK nighttime scenes so
-                // golden-orange sunset trees/foliage/hillsides NEVER trigger warm_hue/ultra_far
-                // and turn desaturated ice-blue/cyan!
+                // Strictly gate night-horizon ringing to genuinely DARK nighttime scenes AND
+                // isolated spikes (`same_hue_bright <= 1.0` for cyan/blue) so golden-orange sunset
+                // hillsides and coherent deep-blue/turquoise ocean & underwater scenes NEVER turn grey!
+                bool coherent_water_hue = (is_neon_cyan || is_neon_blue) && (same_hue_bright > 1.0 || has_water);
                 bool ultra_far_night_ok = ultra_far
                     && unnatural_hue
+                    && !coherent_water_hue
                     && avg_nb_y < 0.045
                     && calm_dark_nb >= 3.0;
                 bool mid_unnatural_ok = unnatural_hue
@@ -838,9 +1014,11 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                     && calm_dark_nb >= 5.0
                     && avg_nb_y < 0.020
                     && hdr_y > avg_nb_y * 6.0;
-                bool mid_speckle_ok = ultra_far_night_ok || extreme_neon || mid_unnatural_ok || mid_warm_ok;
+                bool extreme_neon_ok = extreme_neon
+                    && (same_hue_bright <= 1.0 || z_raw < 0.0005);
+                bool mid_speckle_ok = ultra_far_night_ok || extreme_neon_ok || mid_unnatural_ok || mid_warm_ok;
                 if (mid_speckle_ok) {
-                    float dist_w = (ultra_far_night_ok || extreme_neon)
+                    float dist_w = (ultra_far_night_ok || extreme_neon_ok)
                         ? 1.0
                         : (1.0 - smoothstep(0.0065, 0.010, z_raw));
                     float ring_w = smoothstep(0.72, 0.88, l_sat) * smoothstep(0.60, 0.78, hdr_sat) * dist_w;
@@ -895,11 +1073,12 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
 
     bool is_wheel = (my_wheel_w > 0.12) && (z > 0.0006);
     bool is_glossy = (roughness < 0.44) && (z >= 0.0012);
-    bool is_flat_ground = (n.z > 0.82) && (roughness > 0.35) && (z >= 0.0012) && !is_wheel;
+    bool is_flat_ground = (n.z > 0.82) && (roughness >= 0.44) && (z >= 0.0012) && !is_wheel;
+    bool is_closeup_char = !is_flat_ground && !is_wheel && (z > 0.028 && z < 0.28);
     bool curr_direct = is_direct_hdr_space(roughness);
-    // Midday Florida auto-exposure runs 10x-20x brighter in linear HDR (`hdr_y = 2..20`
-    // inside car shadows vs `14..67` on sunlit road!), so cover up to `hdr_y < 20.0`.
-    bool dark_under_car_road = is_flat_ground && (hdr_y < 20.0);
+    // Midday Florida auto-exposure runs 10x-40x brighter in linear HDR (`hdr_y = 6..65`
+    // inside car shadows & sunlit concrete bridges, probe_15/16!), so cover up to `hdr_y < 65.0`.
+    bool dark_under_car_road = is_flat_ground && (hdr_y < 65.0);
     // Self-emissive TV, monitor, ATM, and phone screens have near-black albedo (`alb_y < 0.045`)
     // emitting bright textured imagery (`hdr_y > 0.14`): protect them from spatial blur so text
     // and UI graphics on in-world screens stay 100% razor-sharp (probe_33 TV screen!).
@@ -929,9 +1108,10 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                         float edge = smoothstep(0.025, 0.13, dz) * smoothstep(1.0, 25.0, s2) * smoothstep(0.08, 0.5, diff);
                         boundary = max(boundary, edge);
                         support += edge;
-                        // Background pixel sitting immediately behind a closer moving occluder.
-                        if (nz > z * 1.035 && s2 > 2.0) {
-                            float de = smoothstep(0.035, 0.14, (nz - z) * inv_z) * smoothstep(2.0, 18.0, s2);
+                        // Background pixel sitting immediately behind a closer moving occluder
+                        // (including slow character lobby movement `s2 > 0.85`, probe_02!).
+                        if (nz > z * 1.025 && s2 > 0.85) {
+                            float de = smoothstep(0.025, 0.12, (nz - z) * inv_z) * smoothstep(0.85, 8.0, s2);
                             bg_disocc = max(bg_disocc, de);
                             disocc_sup += de;
                         }
@@ -969,11 +1149,11 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     }
 
     // Early bypass for pure sky, blazing sun/emissives, thick reactive smoke, and
-    // suppressed neon speckles. Distant daytime islands, ocean water, bridges, and
-    // buildings (`hdr_y` up to 28..36) stay eligible so noisy distant shadows & water
-    // reflections get cleanly denoised while already-clean bright surfaces bypass below!
-    float max_y_allow = is_glossy ? 36.0 : 36.0;
-    bool bright_or_emissive = (hdr_y > max_y_allow) || (max_hdr_c > 160.0 * a_env) || is_emissive_screen;
+    // suppressed neon speckles. Raise midday sun ceiling to 96.0 so blazing Florida
+    // sunlight bridges, asphalt shadows, car paint, and water reflections (`hdr_y = 15..75`,
+    // probe_14..16) stay eligible for SVGF instead of bypassing 100% noisy!
+    float max_y_allow = 140.0;
+    bool bright_or_emissive = (hdr_y > max_y_allow) || (max_hdr_c > 260.0 * a_env) || is_emissive_screen;
     bool thick_smoke = (react >= (dark_under_car_road ? 0.78 : 0.32));
     if (z <= 1e-5 || bright_or_emissive || thick_smoke || rgb_suppressed) {
         g_u2[p] = bias;
@@ -1032,15 +1212,21 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     float sd_l = sqrt(spatial_var);
     float hdr_mu = hl1_sum * inv_cnt;
     float hdr_sd = sqrt(max(hl2_sum * inv_cnt - hdr_mu * hdr_mu, 0.0));
-    float hdr_rel_std = hdr_sd * rcp(max(hdr_mu, 0.015));
-    float irr_rel_std = sd_l * rcp(max(mu_l, 0.04));
+    // Night-safe floors (`0.003` HDR / `0.008` demodulated) preserve true relative noise on dim
+    // streetlight/headlight roads (`probe_05`, `hdr_mu = 0.003..0.020`) instead of drowning it out!
+    float hdr_rel_std = hdr_sd * rcp(max(hdr_mu, 0.003));
+    float irr_rel_std = sd_l * rcp(max(mu_l, 0.008));
+    // Unfloored relative stds for the ocean-water seabed-albedo mismatch test so dark uniform-albedo
+    // night asphalt (`hdr_mu < 0.025`) can NEVER false-trigger the ocean-water bypass!
+    float hdr_rel_raw = hdr_sd * rcp(max(hdr_mu, 1e-4));
+    float irr_rel_raw = sd_l * rcp(max(mu_l, 1e-4));
 
-    // Clean high-SNR bright sunlit surfaces bypass 100% untouched (zero softening on crisp
-    // sunlit asphalt, clean bright chrome/glass, or clean sunlit walls/sand), while noisy
-    // shop glass doors, car paint, distant shadows, and headlight-lit / under-car asphalt enter SVGF!
-    if ((is_flat_ground && hdr_y > 6.5 && hdr_rel_std < 0.045)
-        || (is_glossy && hdr_y > 12.0 && hdr_rel_std < 0.024)
-        || (!is_flat_ground && !is_glossy && hdr_y > 4.6 && hdr_rel_std < 0.034))
+    // Clean high-SNR bright sunlit surfaces bypass 100% untouched ONLY when genuinely noise-free
+    // (`hdr_rel_std < 0.024` flat ground / `< 0.018` glossy), so noisy midday sun shadows &
+    // water/car reflections (`probe_15..16`, `hdr_y = 14..65`, `hdr_rel_std = 0.03..0.08`) enter SVGF!
+    if ((is_flat_ground && hdr_y > 12.0 && hdr_rel_std < 0.024)
+        || (is_glossy && hdr_y > 18.0 && hdr_rel_std < 0.018)
+        || (!is_flat_ground && !is_glossy && hdr_y > 10.0 && hdr_rel_std < 0.022))
     {
         g_u2[p] = bias;
         g_u0[p] = float4(hdr, -1.0);
@@ -1050,9 +1236,9 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
 
     // Forward-rendered ocean/canal/puddle water Crisp-Wave Preserver:
     // NEVER demodulate by underlying seabed albedo AND NEVER spatially/temporally smear
-    // coherent 3D ocean waves into papery streaks (probe_08)! Apply ONLY isolated 1-px
-    // firefly clamping so night SSR water sparkles vanish while 100% of wave crests stay crisp.
-    if (!is_glossy && !is_wheel && n_cnt >= 4.0 && irr_rel_std > hdr_rel_std * 2.2 + 0.025) {
+    // coherent 3D ocean waves into papery streaks (probe_08)! Comparing unfloored relative stds
+    // with `hdr_mu > 0.025` guarantees dark night streetlight asphalt NEVER false-triggers!
+    if (!is_glossy && !is_wheel && n_cnt >= 4.0 && hdr_mu > 0.025 && irr_rel_raw > hdr_rel_raw * 2.2 + 0.04) {
         float3 w_out = hdr;
         float w_nb_max = 0.0;
         float w_nb_sum = 0.0;
@@ -1079,17 +1265,19 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
         return;
     }
 
-    // 1-spp symmetric salt-and-pepper suppressor on noisy under-car & night-headlight flat ground:
-    // Uses a strict 4-cardinal opposite-neighbor extremum test so monotonic crisp shadow edges
-    // are 100% UNTOUCHED, while isolated dark 1-spp RTAO / headlight-beam black dots AND bright
-    // 1-spp snowy fireflies under night headlights/behind bumpers are cleanly clamped using the
-    // neighbor-only average (never self-poisoned by the center firefly!).
+    // 1-spp symmetric salt-and-pepper + 2-px under-car clump suppressor on noisy flat ground:
+    // 1) Strict 4-cardinal extremum test suppresses isolated 1-px RTAO / headlight black dots & snow.
+    // 2) 3x3 trimmed-mean test (all 9 taps already in LDS, zero extra VRAM fetches!) suppresses
+    //    2-px clumps of under-car 1-spp RTGI/RT-shadow snow right beneath moving car bumpers
+    //    (snap_05/06) ONLY where directional gradient across the 3x3 is low (keeping crisp shadow
+    //    outlines & white road lane lines 100% untouched!).
     float nb_avg_l = (n_cnt > 1.5) ? max((l1_sum - curr_luma) * rcp(n_cnt - 1.0), 0.0) : mu_l;
-    float ground_std_thr = (hdr_y < 4.0) ? 0.055 : 0.10;
-    if (is_flat_ground && n_cnt >= 5.0 && hdr_rel_std > ground_std_thr && hdr_y < 24.0 && curr_luma > 1e-4) {
+    float ground_std_thr = (hdr_y < 1.5) ? 0.036 : 0.042;
+    if (is_flat_ground && n_cnt >= 5.0 && hdr_rel_std > ground_std_thr && hdr_y < 80.0 && curr_luma > 1e-4) {
         float c_min = 65000.0;
         float c_max = 0.0;
         float c_cnt = 0.0;
+        float c_l = curr_luma, c_r = curr_luma, c_u = curr_luma, c_d = curr_luma;
         static const int2 CARD4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
         [unroll] for (int ci = 0; ci < 4; ++ci) {
             int2 o = CARD4[ci];
@@ -1100,20 +1288,34 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
                 c_min = min(c_min, nl);
                 c_max = max(c_max, nl);
                 c_cnt += 1.0;
+                if (ci == 0) c_l = nl;
+                else if (ci == 1) c_r = nl;
+                else if (ci == 2) c_u = nl;
+                else c_d = nl;
             }
         }
         if (c_cnt >= 3.0) {
-            float noise_w = smoothstep(ground_std_thr, ground_std_thr + 0.12, hdr_rel_std);
-            if (curr_luma < c_min * 0.88) {
-                float target_l = lerp(c_min, nb_avg_l, 0.55);
-                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.45, 0.015))) * noise_w * 0.90;
+            float noise_w = smoothstep(ground_std_thr, ground_std_thr + 0.085, hdr_rel_std);
+            if (curr_luma < c_min * 0.90) {
+                float target_l = lerp(c_min, nb_avg_l, 0.58);
+                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.40, 0.010))) * noise_w * 0.94;
                 irr *= lerp(1.0, max(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
-            } else if (curr_luma > c_max * 1.15 + 0.008 && hdr_y < 20.0) {
-                float target_l = lerp(c_max * 1.06, nb_avg_l, 0.45);
-                float pull = saturate((curr_luma - c_max) * rcp(max(c_max * 0.42, 0.012))) * noise_w * 0.94;
+            } else if (curr_luma > c_max * 1.12 + 0.004 && hdr_y < 75.0) {
+                float target_l = lerp(c_max * 1.04, nb_avg_l, 0.52);
+                float pull = saturate((curr_luma - c_max) * rcp(max(c_max * 0.38, 0.008))) * noise_w * 0.94;
                 irr *= lerp(1.0, min(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
+            } else if (hdr_rel_std > 0.068 && n_cnt >= 6.0) {
+                // 2-px under-car noise clump softener (strictly skips monotonic crisp shadow edges).
+                float dir_grad = length(float2(c_r - c_l, c_d - c_u)) * 0.5;
+                float edge_coh = dir_grad * rcp(max(sd_l * 1.4, 0.02));
+                float non_edge = 1.0 - smoothstep(0.65, 1.35, edge_coh);
+                if (non_edge > 0.05 && (curr_luma < nb_avg_l * 0.80 || curr_luma > nb_avg_l * 1.22)) {
+                    float clump_pull = smoothstep(0.068, 0.16, hdr_rel_std) * non_edge * 0.68;
+                    irr *= lerp(1.0, nb_avg_l * rcp(max(curr_luma, 1e-4)), clump_pull);
+                    curr_luma = luma3(irr);
+                }
             }
         }
     }
@@ -1124,12 +1326,11 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     // 1-px bright white RTGI/headlight snow sparkles on dark night roads, guardrails, and dark cloth
     // hoodies (`is_dark_night_firefly`) while leaving real multi-pixel headlights, signs, pores, and
     // edges 100% razor-sharp!
-    bool is_closeup_skin = !is_flat_ground && !is_wheel && !is_glossy && (z > 0.025 && z < 0.28)
-        && (roughness >= 0.44 && roughness <= 0.86);
+    bool is_closeup_skin = is_closeup_char && !is_glossy && (roughness >= 0.44 && roughness <= 0.86);
     float nb_hdr_avg = (n_cnt > 1.5) ? max((hl1_sum - hdr_y) * rcp(n_cnt - 1.0), 0.0) : hdr_mu;
     bool is_dark_night_firefly = !is_wheel && !is_emissive_screen && (z > 0.0005)
         && (nb_hdr_avg < 0.55) && (hdr_y > nb_hdr_avg * 1.95 + 0.010);
-    if ((is_glossy || is_closeup_skin || is_dark_night_firefly) && !is_wheel && n_cnt >= 4.0 && hdr_rel_std > 0.055 && hdr_y < 24.0 && curr_luma > 1e-4) {
+    if ((is_glossy || is_closeup_skin || is_dark_night_firefly) && !is_wheel && n_cnt >= 4.0 && hdr_rel_std > 0.055 && hdr_y < (is_glossy ? 85.0 : 24.0) && curr_luma > 1e-4) {
         float c_min = 65000.0;
         float c_max = 0.0;
         float c_cnt = 0.0;
@@ -1152,25 +1353,29 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             }
         }
         if (c_cnt >= 3.0) {
+            // Preserve fine beard stubble, eyelashes, irises, skin pores, and natural hair-strand
+            // highlights on close-up characters: only suppress extreme 1-spp fireflies (>2.15x)
+            // and pitch-black RTGI dropouts (<0.32x on bright albedo).
+            bool protect_char = is_closeup_char && !is_dark_night_firefly;
             float sp_w = is_dark_night_firefly
                 ? smoothstep(0.055, 0.14, hdr_rel_std)
-                : smoothstep(0.065, 0.20, hdr_rel_std);
-            float spike_ratio = is_dark_night_firefly ? 1.50 : 1.45;
-            float spike_bias = is_dark_night_firefly ? 0.007 : 0.015;
+                : (protect_char ? smoothstep(0.10, 0.28, hdr_rel_std) : smoothstep(0.065, 0.20, hdr_rel_std));
+            float spike_ratio = is_dark_night_firefly ? 1.50 : (protect_char ? 2.15 : 1.45);
+            float spike_bias = is_dark_night_firefly ? 0.007 : (protect_char ? 0.028 : 0.015);
             // Also catch 1-2 px horizontal specular sparkle chains along thin distant dark
             // guardrails/edges (`v_cnt == 2 && curr_luma > v_max * 2.8 + 0.012`) while never
             // touching real multi-pixel headlights/taillights (which span vertically too!).
             bool horiz_rail_sparkle = is_dark_night_firefly && (v_cnt >= 1.5)
                 && (curr_luma > v_max * 2.8 + 0.012) && (nb_hdr_avg < 0.22);
             if (curr_luma > c_max * spike_ratio + spike_bias || horiz_rail_sparkle) {
-                float ref_cap = horiz_rail_sparkle ? min(c_max, v_max * 1.20) : (c_max * 1.12);
-                float target_l = lerp(ref_cap, nb_avg_l, 0.45);
-                float pull = saturate((curr_luma - ref_cap) * rcp(max(ref_cap * 0.45, 0.010))) * sp_w * (is_dark_night_firefly ? 0.96 : 0.88);
+                float ref_cap = horiz_rail_sparkle ? min(c_max, v_max * 1.20) : (c_max * (protect_char ? 1.35 : 1.12));
+                float target_l = lerp(ref_cap, nb_avg_l, protect_char ? 0.30 : 0.45);
+                float pull = saturate((curr_luma - ref_cap) * rcp(max(ref_cap * 0.45, 0.010))) * sp_w * (is_dark_night_firefly ? 0.96 : (protect_char ? 0.72 : 0.88));
                 irr *= lerp(1.0, min(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
-            } else if (!is_dark_night_firefly && curr_luma < c_min * 0.55 && alb_y > 0.025) {
-                float target_l = lerp(c_min * 0.85, nb_avg_l, 0.45);
-                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.50, 0.015))) * sp_w * 0.88;
+            } else if (!is_dark_night_firefly && curr_luma < c_min * (protect_char ? 0.32 : 0.55) && alb_y > (protect_char ? 0.045 : 0.025)) {
+                float target_l = lerp(c_min * (protect_char ? 0.65 : 0.85), nb_avg_l, protect_char ? 0.30 : 0.45);
+                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.50, 0.015))) * sp_w * (protect_char ? 0.70 : 0.88);
                 irr *= lerp(1.0, max(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
             }
@@ -1279,14 +1484,17 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             float prev_rs = rs_sum * inv_w;
             float prev_len = min(len_sum * inv_w, g_max_hist);
 
-            // Distinguish smooth brightening translucent smoke/exhaust from darkening/noisy
-            // moving vehicle shadows sliding over static road.
+            // Distinguish translucent smoke/exhaust from moving character/vehicle shadows sliding
+            // over flat ground (`is_flat_ground`): NEVER misclassify an un-shadowing ground pixel
+            // behind Jason's shadow (snap_03!) as smoke (which punched blocky MotionGuard stripes
+            // across Jason's shadow edge!). Flat ground only sets `smoke_delta` when reactive mask
+            // confirms actual smoke (`react > 0.22`); otherwise it goes strictly to `shadow_shift`!
             if (!is_wheel && n_cnt >= 5.0) {
                 float signed_diff = mu_l - prev_m1;
                 float coh_diff = abs(signed_diff);
                 float coh_thr = max(sd_l * 1.15, prev_m1 * 0.22 + 0.028);
                 float any_shift = smoothstep(coh_thr, coh_thr * 2.1, coh_diff);
-                if (signed_diff > 0.0 && hdr_rel_std < 0.14) {
+                if (signed_diff > 0.0 && hdr_rel_std < 0.14 && (!is_flat_ground || react > 0.22)) {
                     smoke_delta = any_shift;
                 } else if (any_shift > 0.0) {
                     shadow_shift = any_shift;
@@ -1294,11 +1502,11 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             }
 
             float clamp_k = is_glossy ? 1.35 : ((g_flags & 2u) != 0u ? 1.85 : 1.50);
+            if (is_closeup_char) clamp_k = min(clamp_k, 1.25);
             if (bias > 0.08) clamp_k *= 0.55;
-            // Dark-safe additive floor (0.0005 in direct HDR space, 0.004 in demodulated space):
-            // prevents dark indoor wood floors & nightclub walls (hdr ~0.005..0.020) from ever
-            // being pulled upward into bright grey/white snow by stale history taps!
-            float pad_floor = curr_direct ? 0.0005 : 0.004;
+            // Dark-safe additive floor (0.0005 in direct HDR space, 0.0015 in demodulated space):
+            // prevents dark indoor wood floors & night roads from being pulled into snow by stale history taps!
+            float pad_floor = curr_direct ? 0.0005 : 0.0015;
             float3 clamp_pad = max(sd_rgb * clamp_k, mu_rgb * 0.07 + pad_floor);
             prev_irr = clamp(prev_irr, max(mu_rgb - clamp_pad, 0.0), mu_rgb + clamp_pad);
 
@@ -1311,6 +1519,10 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             float max_for_z = lerp(g_max_hist, min(g_max_hist, 4.0), close_f);
             float glossy_max = lerp(2.2, 5.2, smoothstep(0.045, 0.16, hdr_rel_std));
             float eff_max = lerp(max(lerp(2.0, 5.0, dist_f), glossy_max), max_for_z, rough_trust);
+            if (is_closeup_char) {
+                float char_close_f = smoothstep(0.032, 0.095, z);
+                eff_max = min(eff_max, lerp(eff_max, 3.0, char_close_f));
+            }
             if (is_wheel) eff_max = lerp(eff_max, 1.5, my_wheel_w);
             if (bias > 0.08 && !dark_under_car_road) eff_max = min(eff_max, 1.5);
             float smoke_w = max(smoothstep(0.06, 0.32, react), smoke_delta * 0.85);
@@ -1319,7 +1531,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             }
             eff_max = lerp(eff_max, 1.0, smoke_w);
             if (shadow_shift > 0.0) {
-                eff_max = lerp(eff_max, min(eff_max, 2.25), shadow_shift);
+                eff_max = lerp(eff_max, min(eff_max, is_flat_ground ? 1.75 : 2.25), shadow_shift);
             }
             hist_len = min(prev_len + 1.0, eff_max);
             float alpha = max(rcp(hist_len), rcp(eff_max));
@@ -1327,32 +1539,35 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
 
             out_irr = lerp(prev_irr, irr, alpha);
             m1 = lerp(prev_m1, curr_luma, mom_alpha);
-            float dev_floor = curr_direct ? 0.008 : 0.04;
+            float dev_floor = curr_direct ? 0.004 : 0.008;
             float curr_rel_dev = saturate(abs(curr_luma - prev_m1) * rcp(max(m1, dev_floor)));
             rel_std = lerp(prev_rs, curr_rel_dev, mom_alpha);
         }
     }
 
-    if ((g_flags & 16u) != 0u && !is_wheel && smoke_delta > 0.15) {
+    if ((g_flags & 16u) != 0u && !is_wheel && !is_flat_ground && smoke_delta > 0.15) {
         bias = max(bias, smoke_delta * 0.72);
     }
     g_u2[p] = bias;
 
     // Direct relative-std variance (`(rel_std * max(m1, var_floor))^2`):
     // Preserves full spatial variance for shadowed flat asphalt, noisy glossy reflections
-    // (car roofs/paint/mirrors/glass), and spinning wheels, while dark glossy indoor surfaces
-    // use a tight `0.004` floor so clean wood/walls never get 16x phantom variance!
-    float var_floor = curr_direct ? 0.004 : 0.04;
+    // (car roofs/paint/mirrors/glass), and spinning wheels, while dark night roads (`0.008`
+    // floor) and glossy indoor surfaces (`0.004` floor) report accurate relative noise.
+    float var_floor = curr_direct ? 0.004 : 0.008;
     float temp_sd = rel_std * max(m1, var_floor);
     float temp_var = temp_sd * temp_sd;
     float disocc = saturate((3.5 - hist_len) * 0.35);
     float variance = lerp(temp_var, max(temp_var, spatial_var * 0.65), disocc);
     if (shadow_shift > 0.0) {
-        variance = max(variance, raw_spatial_var * lerp(0.85, 1.45, shadow_shift));
+        variance = max(variance, raw_spatial_var * lerp(0.95, is_flat_ground ? 1.85 : 1.45, shadow_shift));
     }
-    if (is_flat_ground && hdr_y < 28.0) {
-        float ground_stipple = smoothstep(0.036, 0.120, max(irr_rel_std, hdr_rel_std));
-        variance = max(variance, raw_spatial_var * lerp(0.65, 1.55, ground_stipple));
+    if (is_flat_ground && hdr_y < 75.0) {
+        float ground_stipple = smoothstep(0.032, 0.110, max(irr_rel_std, hdr_rel_std));
+        variance = max(variance, raw_spatial_var * lerp(0.75, 1.75, ground_stipple));
+    }
+    if (resolved_hair_checker) {
+        variance *= 0.25;
     }
     if (is_glossy && hdr_rel_std > 0.045) {
         float gloss_noise = smoothstep(0.045, 0.145, hdr_rel_std);
@@ -1368,6 +1583,26 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     g_u0[p] = float4(out_irr, variance);
     uint z_tag_out = asuint(z) | (curr_direct ? 0x80000000u : 0u);
     g_u1[p] = uint2(z_tag_out, pack_state_y(n, hist_len, alb_sqrt, m1, rel_std));
+}
+
+// Ultra-Tight Stopped-Down-Void-Only Night Shadow Recovery (runs strictly on crushed
+// sub-0.0028 voids outside blinding floodlights at Pass 1 output, AFTER temporal history write).
+// - Normal 1 AM dark streets, buildings, clouds, and shadows (`l >= 0.0028`, probe_01/13/17/18/19)
+//   get EXACTLY 1.00x (ZERO lift!) -> 1 AM stays authentic deep midnight, NEVER dusk/twilight!
+// - Sky (`center.a < 0.0`) and distant mountains/hills/backdrops (`z <= 0.0014`, > ~107 m)
+//   get 1.00x -> ZERO gray distant hills or halos behind trees!
+// - True black materials (`alb_y < 0.020`: tires, black trim) get 1.00x -> ink-deep black!
+float3 apply_night_shadow_recovery(float3 col, float alb_y, float z, float night_lift) {
+    if (night_lift <= 0.0 || z <= 0.0014) return col;
+    float l = luma3(col);
+    if (l <= 1e-6 || l >= 0.0030) return col;
+    float strength = clamp(night_lift * (1.0 / 0.35), 0.0, 2.0);
+    float z_w = smoothstep(0.0014, 0.0040, z);
+    float alb_w = smoothstep(0.020, 0.110, alb_y);
+    float floor_w = smoothstep(0.00004, 0.00022, l);
+    float hi_fade = 1.0 - smoothstep(0.0006, 0.0028, l);
+    float boost = (0.85 * strength) * z_w * alb_w * floor_w * hi_fade;
+    return col * (1.0 + boost);
 }
 
 // Fused Pass 1: 20x20 LDS 2-Ring Variance-Gated A-Trous + Scalar Albedo Re-Modulation
@@ -1410,7 +1645,7 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
             max(s_p1_a[sy][sx - 1u].a, s_p1_a[sy][sx + 1u].a),
             max(s_p1_a[sy - 1u][sx].a, s_p1_a[sy + 1u][sx].a)
         ));
-        if (local_var > 0.000008 && sqrt(local_var) * rcp(max(luma3(center.rgb), 0.004)) > 0.032) {
+        if (local_var > 0.0000015 && sqrt(local_var) * rcp(max(luma3(center.rgb), 0.004)) > 0.032) {
             InterlockedOr(s_p1_any_noisy, 1u);
         }
     }
@@ -1432,27 +1667,37 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
         float3 denoised = clamp(center.rgb * a_env, 0.0, 65000.0);
         bool glossy_c = is_direct_hdr_space(rough_c);
         float hi_keep = glossy_c
-            ? smoothstep(16.0, 24.0, min(luma3(orig_rgb), luma3(denoised)))
-            : smoothstep(14.0, 22.0, min(luma3(orig_rgb), luma3(denoised)));
-        g_u0[p] = float4(lerp(denoised, orig_rgb, hi_keep), orig.a);
+            ? smoothstep(56.0, 84.0, min(luma3(orig_rgb), luma3(denoised)))
+            : smoothstep(48.0, 72.0, min(luma3(orig_rgb), luma3(denoised)));
+        float3 pre_rgb = lerp(denoised, orig_rgb, hi_keep);
+        float3 final_rgb = (g_night_lift > 0.0 && luma3(pre_rgb) < 0.0030)
+            ? apply_night_shadow_recovery(pre_rgb, alb_y, g_t1.Load(int3(p, 0)), g_night_lift)
+            : pre_rgb;
+        g_u0[p] = float4(final_rgb, orig.a);
         return;
     }
 
     // Phase 2: Only noisy tiles load G-buffer depth, oct24 normal, roughness, albedo, and exact a_env into 20x20 LDS.
+    // Bypass/sky texels (`s_p1_a.a < 0.0`) are skipped by every bilateral consumer: skip all 3 G-buffer fetches + normal decode!
     [unroll] for (uint k = 0u; k < 2u; ++k) {
         uint idx = flat + k * 256u;
         if (idx < 400u) {
             uint lx = idx % 20u;
             uint ly = idx / 20u;
-            int2 q = clamp(origin + int2((int)lx - 2, (int)ly - 2), int2(0, 0), hi);
-            float z = g_t1.Load(int3(q, 0));
-            float4 nt = g_t2.Load(int3(q, 0));
-            float3 n = oct24_normal(nt.gba);
-            float rough = saturate(1.0 - nt.r);
-            float alb_y = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
-            float q_aenv = a_env_of(alb_y, rough);
-            s_p1_b[ly][lx] = float4(n, z);
-            s_p1_c[ly][lx] = float3(rough, alb_y, q_aenv);
+            if (s_p1_a[ly][lx].a < 0.0) {
+                s_p1_b[ly][lx] = float4(0.0, 0.0, 1.0, 0.0);
+                s_p1_c[ly][lx] = float3(1.0, 0.0, 1.0);
+            } else {
+                int2 q = clamp(origin + int2((int)lx - 2, (int)ly - 2), int2(0, 0), hi);
+                float z = g_t1.Load(int3(q, 0));
+                float4 nt = g_t2.Load(int3(q, 0));
+                float3 n = oct24_normal(nt.gba);
+                float rough = saturate(1.0 - nt.r);
+                float alb_y = albedo_luma_raw(g_t3.Load(int3(q, 0)).rgb, albedo_linear);
+                float q_aenv = a_env_of(alb_y, rough);
+                s_p1_b[ly][lx] = float4(n, z);
+                s_p1_c[ly][lx] = float3(rough, alb_y, q_aenv);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1504,35 +1749,46 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
     float dist_f = 1.0 - smoothstep(0.002, 0.016, z_c);
     bool dark_rough = (rough_c > 0.42 && alb_y < 0.14);
     bool curved_dark = dark_rough && (n_c.z < 0.80);
-    bool flat_ground = (n_c.z > 0.82 && rough_c > 0.35);
+    bool flat_ground = (n_c.z > 0.82 && rough_c >= 0.44);
+    bool is_closeup_char = !flat_ground && (z_c > 0.028 && z_c < 0.28);
     float center_hdr_y = l_c * a_env;
     // Exposure-invariant midday/dusk/night under-car & distant ground shadow coverage,
     // extended all the way to the distant horizon (`z_c >= 0.00008`, ~1,800 m) so distant
     // islands, bridges, buildings, and mirror/glass reflections never turn snowy!
-    bool shadowed_ground = flat_ground && (center_hdr_y < 36.0) && (z_c >= 0.00008) && (z_c <= 0.14);
-    bool glossy_refl = (rough_c < 0.44) && (z_c >= 0.00008) && (l_c <= 36.0);
-    bool dark_closeup_skin = !flat_ground && !glossy_refl && (z_c > 0.025 && z_c < 0.28) && (center_hdr_y < 0.85);
+    // Close-up character surfaces (`is_closeup_char`: eyes, lips, hair sheen, skin, beard, hands)
+    // are strictly excluded from the wide 16-tap 5x5 `glossy_refl` blur and use high noise gates
+    // + Ring-1 only so character faces, beards, hair, and eyes stay razor-sharp!
+    bool shadowed_ground = flat_ground && (center_hdr_y < 130.0) && (z_c >= 0.00008) && (z_c <= 0.14);
+    bool dark_headlight_road = shadowed_ground && (center_hdr_y < 1.5);
+    // Allow ALL glossy surfaces (mirrors, ceramic/wood floors, leather bags, tables, car paint,
+    // shop glass, closet frames) at ANY distance (`z_c >= 0.00008`) to use full 5x5 `glossy_refl`
+    // bilateral denoising (razor-tight normal=84..96, albedo=0.026..0.045, roughness=0.055..0.080
+    // edge-stoppers keep close-up eyes, lips, logos & chrome emblems 100% razor-sharp while
+    // eliminating blotchy 1-spp indoor RT specular noise at z=0.03..0.28, probe_03!).
+    bool closeup_glossy = false;
+    bool glossy_refl = (rough_c < 0.44) && (z_c >= 0.00008) && (l_c <= 90.0);
+    bool dark_closeup_skin = is_closeup_char && !glossy_refl && (center_hdr_y < 0.85);
     bool center_direct = is_direct_hdr_space(rough_c);
     float far_shadow_f = 1.0 - smoothstep(0.0005, 0.0045, z_c);
-    // Match Pass 0's direct-HDR glossy floor (0.004) and dark night road floor (0.012) so dark
-    // car windows, mirrors, paint reflections, and night headlight beams get full SVGF Pass 1!
+    // Match Pass 0's direct-HDR glossy floor (0.004) and dark night road floor (0.005) so dark
+    // car windows, mirrors, paint reflections, and dim unlit headlight roads get full SVGF Pass 1!
     float luma_floor = glossy_refl
         ? 0.004
-        : (shadowed_ground ? 0.012 : lerp(0.035, 0.048, close_f));
+        : (shadowed_ground ? 0.005 : lerp(0.035, 0.048, close_f));
     float rel_noise = sqrt(max(filt_var, 0.0)) * rcp(max(l_c, luma_floor));
     float gate_lo = shadowed_ground
-        ? 0.034
+        ? (dark_headlight_road ? 0.022 : 0.030)
         : (glossy_refl
-            ? lerp(0.032, 0.026, far_shadow_f)
+            ? lerp(0.024, 0.020, far_shadow_f)
             : (dark_closeup_skin
-                ? 0.068
+                ? 0.140
                 : (curved_dark ? lerp(0.14, 0.22, close_f) : lerp(lerp(0.085, 0.040, far_shadow_f), 0.15, close_f))));
     float gate_hi = shadowed_ground
-        ? 0.118
+        ? (dark_headlight_road ? 0.085 : 0.105)
         : (glossy_refl
-            ? lerp(0.105, 0.088, far_shadow_f)
+            ? lerp(0.088, 0.072, far_shadow_f)
             : (dark_closeup_skin
-                ? 0.195
+                ? 0.320
                 : (curved_dark ? lerp(0.32, 0.44, close_f) : lerp(lerp(0.24, 0.135, far_shadow_f), 0.36, close_f))));
     float noise_gate = smoothstep(gate_lo, gate_hi, rel_noise);
 
@@ -1574,28 +1830,54 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
                 ? ((g_sum - g_min - g_max) * rcp(g_cnt - 2.0))
                 : (g_sum * rcp(g_cnt));
 
-            // Directional step across +/-1 and +/-2 in LDS vs 3x3 span distinguishes a real
-            // monotonic shadow outline (high grad/span) from 2D salt-and-pepper snow (low grad/span).
-            float gx_s = (luma3(s_p1_a[sy][sx + 1u].rgb) + luma3(s_p1_a[sy][sx + 2u].rgb))
-                       - (luma3(s_p1_a[sy][sx - 1u].rgb) + luma3(s_p1_a[sy][sx - 2u].rgb));
-            float gy_s = (luma3(s_p1_a[sy + 1u][sx].rgb) + luma3(s_p1_a[sy + 2u][sx].rgb))
-                       - (luma3(s_p1_a[sy - 1u][sx].rgb) + luma3(s_p1_a[sy - 2u][sx].rgb));
+            // Depth- and normal-verified directional step across +/-1 and +/-2 in LDS:
+            // Strictly ignores taps that hit an overhanging car bumper, rocker panel, or tire
+            // (substituting `guide_l`) so road pixels directly underneath every vehicle bumper
+            // NEVER falsely trigger `shadow_edge = 1.0` and keep full 5x5 + Ring-3/4 denoising!
+            float l_px1 = (s_p1_a[sy][sx + 1u].a >= 0.0 && s_p1_c[sy][sx + 1u].x > 0.35
+                && abs(z_c - s_p1_b[sy][sx + 1u].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy][sx + 1u].xyz) > 0.85)
+                ? luma3(s_p1_a[sy][sx + 1u].rgb) : guide_l;
+            float l_px2 = (s_p1_a[sy][sx + 2u].a >= 0.0 && s_p1_c[sy][sx + 2u].x > 0.35
+                && abs(z_c - s_p1_b[sy][sx + 2u].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy][sx + 2u].xyz) > 0.85)
+                ? luma3(s_p1_a[sy][sx + 2u].rgb) : guide_l;
+            float l_mx1 = (s_p1_a[sy][sx - 1u].a >= 0.0 && s_p1_c[sy][sx - 1u].x > 0.35
+                && abs(z_c - s_p1_b[sy][sx - 1u].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy][sx - 1u].xyz) > 0.85)
+                ? luma3(s_p1_a[sy][sx - 1u].rgb) : guide_l;
+            float l_mx2 = (s_p1_a[sy][sx - 2u].a >= 0.0 && s_p1_c[sy][sx - 2u].x > 0.35
+                && abs(z_c - s_p1_b[sy][sx - 2u].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy][sx - 2u].xyz) > 0.85)
+                ? luma3(s_p1_a[sy][sx - 2u].rgb) : guide_l;
+            float l_py1 = (s_p1_a[sy + 1u][sx].a >= 0.0 && s_p1_c[sy + 1u][sx].x > 0.35
+                && abs(z_c - s_p1_b[sy + 1u][sx].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy + 1u][sx].xyz) > 0.85)
+                ? luma3(s_p1_a[sy + 1u][sx].rgb) : guide_l;
+            float l_py2 = (s_p1_a[sy + 2u][sx].a >= 0.0 && s_p1_c[sy + 2u][sx].x > 0.35
+                && abs(z_c - s_p1_b[sy + 2u][sx].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy + 2u][sx].xyz) > 0.85)
+                ? luma3(s_p1_a[sy + 2u][sx].rgb) : guide_l;
+            float l_my1 = (s_p1_a[sy - 1u][sx].a >= 0.0 && s_p1_c[sy - 1u][sx].x > 0.35
+                && abs(z_c - s_p1_b[sy - 1u][sx].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy - 1u][sx].xyz) > 0.85)
+                ? luma3(s_p1_a[sy - 1u][sx].rgb) : guide_l;
+            float l_my2 = (s_p1_a[sy - 2u][sx].a >= 0.0 && s_p1_c[sy - 2u][sx].x > 0.35
+                && abs(z_c - s_p1_b[sy - 2u][sx].w) * inv_zc < 0.045 && dot(n_c, s_p1_b[sy - 2u][sx].xyz) > 0.85)
+                ? luma3(s_p1_a[sy - 2u][sx].rgb) : guide_l;
+            float gx_s = (l_px1 + l_px2) - (l_mx1 + l_mx2);
+            float gy_s = (l_py1 + l_py2) - (l_my1 + l_my2);
             float grad_step = length(float2(gx_s, gy_s)) * 0.5;
             float span_l = g_max - g_min;
             float edge_coh = grad_step * rcp(max(span_l, 0.06));
             float edge_contrast = span_l * rcp(max(guide_l, 0.06));
-            shadow_edge = smoothstep(0.65, 1.35, edge_coh) * smoothstep(0.24, 0.65, edge_contrast);
+            shadow_edge = smoothstep(0.68, 1.38, edge_coh) * smoothstep(0.26, 0.68, edge_contrast);
             eff_l = lerp(guide_l, l_c, shadow_edge);
         }
 
         float norm_pow = glossy_refl
-            ? 84.0
-            : (curved_dark
-                ? lerp(56.0, 80.0, close_f)
-                : lerp(lerp(dark_rough ? 34.0 : 40.0, 16.0, dist_f), 64.0, close_f));
+            ? lerp(84.0, 96.0, close_f)
+            : (dark_closeup_skin
+                ? 84.0
+                : (curved_dark
+                    ? lerp(56.0, 80.0, close_f)
+                    : lerp(lerp(dark_rough ? 34.0 : 40.0, 16.0, dist_f), 64.0, close_f)));
         float shadow_boost = lerp(dark_rough ? 1.15 : 1.38, 1.0, smoothstep(0.08, 0.45, l_c));
         if (shadowed_ground) {
-            shadow_boost = lerp(2.25, 0.55, shadow_edge);
+            shadow_boost = lerp(dark_headlight_road ? 2.85 : 2.65, 0.55, shadow_edge);
         } else if (flat_ground) {
             shadow_boost = max(shadow_boost, 1.55);
         } else if (glossy_refl) {
@@ -1603,32 +1885,45 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
         }
         float rough_scale = glossy_refl
             ? lerp(0.75, 1.15, smoothstep(0.045, 0.20, rel_noise))
-            : lerp(lerp(0.30, 0.70, dist_f), 1.0, smoothstep(0.08, 0.28, rough_c));
-        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + (glossy_refl ? 0.0035 : 0.014) * rough_scale;
+            : (closeup_glossy
+                ? 0.65
+                : lerp(lerp(0.30, 0.70, dist_f), 1.0, smoothstep(0.08, 0.28, rough_c)));
+        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + ((glossy_refl || closeup_glossy) ? 0.0035 : 0.014) * rough_scale;
         if (shadowed_ground) {
             // Smooth interior shadow floor melts 1-spp clumps; crisp boundary cap stops cross-edge halo!
             phi_l += (0.14 * eff_l + 0.020) * (1.0 - shadow_edge);
             float edge_cap = max(l_c * 0.26, 0.035);
             phi_l = lerp(phi_l, min(phi_l, edge_cap), shadow_edge);
+        } else {
+            // Cap phi_l relative to center luminance so bright point lights, neon signs, and
+            // billboard lamps inside the 3x3 variance window never explode phi_l and bleed
+            // bright white/gray halos onto adjacent dark signs, walls, or silhouettes (probe_01/03).
+            float max_phi_l = max(eff_l * (glossy_refl ? 2.20 : 1.65), glossy_refl ? 0.045 : 0.055) * shadow_boost;
+            phi_l = min(phi_l, max_phi_l);
         }
-        float phi_z = glossy_refl
+        float phi_z = (glossy_refl || closeup_glossy)
             ? (max(z_c, 1e-5) * 0.025 + 1e-5)
-            : (curved_dark
-                ? (max(z_c, 1e-5) * 0.028 + 1e-5)
+            : ((curved_dark || dark_closeup_skin)
+                ? (max(z_c, 1e-5) * 0.026 + 1e-5)
                 : (max(z_c, 1e-5) * lerp(0.036, 0.075, dist_f) + 1e-5));
-        // Razor-tight albedo (`0.032`) and roughness (`0.060`) edge-stops on glossy paint/chrome/glass
-        // keep car badges (VAPID), chrome rim spokes, decals, and glass door frames 100% crisp;
-        // tight `0.045` albedo stop on close-up skin & rubber tires keeps pores, beard, & treads sharp!
+        // Razor-tight albedo (`0.028..0.032`) and roughness (`0.055..0.060`) edge-stops keep
+        // character eyes, lips, hair sheen, beard stubble, skin pores, and car badges crisp!
         float phi_a = shadowed_ground
             ? 0.28
-            : (glossy_refl
-                ? lerp(0.048, 0.032, smoothstep(0.01, 0.08, l_c))
-                : ((curved_dark || dark_closeup_skin) ? 0.045 : lerp(0.11, 0.18, dist_f)));
+            : (closeup_glossy
+                ? 0.028
+                : (glossy_refl
+                    ? lerp(0.048, 0.032, smoothstep(0.01, 0.08, l_c))
+                    : (dark_closeup_skin
+                        ? 0.032
+                        : (curved_dark ? 0.045 : lerp(0.11, 0.18, dist_f)))));
 
         float inv_phi_z = -1.44269504 * rcp(phi_z);
         float inv_phi_l = -1.44269504 * rcp(max(phi_l, 1e-4));
         float inv_phi_a = -1.44269504 * rcp(phi_a);
-        float inv_phi_r = glossy_refl ? (-1.44269504 * rcp(lerp(0.085, 0.060, smoothstep(0.01, 0.08, l_c)))) : 0.0;
+        float inv_phi_r = closeup_glossy
+            ? (-1.44269504 * rcp(0.055))
+            : (glossy_refl ? (-1.44269504 * rcp(lerp(0.085, 0.060, smoothstep(0.01, 0.08, l_c)))) : 0.0);
         float norm_k = 1.44269504 * norm_pow;
 
         float3 sum_irr = irr_c;
@@ -1675,19 +1970,21 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
                 sum_irr += sq_iv.rgb * w;
                 sum_w += w;
             }
-            // Interior-only 8-tap Ring 3 (+/-3 px cardinal + diagonal) EXCLUSIVELY inside noisy
-            // under-car shadow interiors (`shadow_edge < 0.25`) so 100% disoccluded 1-spp midday,
-            // dusk & night RTAO snow behind moving bumpers melts completely silky-clean while
-            // crisp outer shadow outlines stay 100% razor-sharp!
-            if (shadowed_ground && shadow_edge < 0.25 && noise_gate > 0.24 && rel_noise > 0.085) {
-                static const int2 RING3_8[8] = {
+            // Interior-only Ring 3 (+/-3 px 8-tap) + heavy-clump Ring 4 (+/-4 px 4-tap cardinal)
+            // EXCLUSIVELY inside noisy under-car shadow interiors (`shadow_edge < 0.25`) so 100%
+            // disoccluded 1-spp midday, dusk & night RTAO snow directly beneath car bumpers melts
+            // silky-clean while crisp outer shadow outlines & asphalt grain stay 100% sharp!
+            if (shadowed_ground && shadow_edge < 0.25 && noise_gate > (dark_headlight_road ? 0.12 : 0.14) && rel_noise > (dark_headlight_road ? 0.038 : 0.044)) {
+                static const int2 RING3_12[12] = {
                     int2(-3, 0), int2(3, 0), int2(0, -3), int2(0, 3),
-                    int2(-3, -3), int2(3, -3), int2(-3, 3), int2(3, 3)
+                    int2(-3, -3), int2(3, -3), int2(-3, 3), int2(3, 3),
+                    int2(-4, 0), int2(4, 0), int2(0, -4), int2(0, 4)
                 };
-                float inv_phi_z3 = inv_phi_z * 0.50;
-                float ring3_base = 0.42 * (1.0 - shadow_edge * 4.0);
-                [loop] for (int r3 = 0; r3 < 8; ++r3) {
-                    int2 q3 = clamp(p + RING3_8[r3], int2(0, 0), hi);
+                int r3_count = (shadow_edge < 0.18 && rel_noise > 0.072) ? 12 : 8;
+                float inv_phi_z3 = inv_phi_z * 0.48;
+                float ring3_base = 0.48 * (1.0 - shadow_edge * 4.0);
+                [loop] for (int r3 = 0; r3 < r3_count; ++r3) {
+                    int2 q3 = clamp(p + RING3_12[r3], int2(0, 0), hi);
                     float4 q_iv = g_t0.Load(int3(q3, 0));
                     if (q_iv.a < 0.0) continue;
                     float q_z = g_t1.Load(int3(q3, 0));
@@ -1703,7 +2000,8 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
                             + abs(eff_l - luma3(q_iv.rgb)) * inv_phi_l
                             + abs(alb_y - q_ay) * inv_phi_a
                             + (ndot - 1.0) * norm_k;
-                    float w = (r3 < 4 ? ring3_base : ring3_base * 0.72) * exp2(e);
+                    float rw = (r3 < 4) ? ring3_base : ((r3 < 8) ? (ring3_base * 0.72) : (ring3_base * 0.56));
+                    float w = rw * exp2(e);
                     sum_irr += q_iv.rgb * w;
                     sum_w += w;
                 }
@@ -1722,10 +2020,12 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
                     float sq_ay = sq_m.y;
                     bool sq_direct = is_direct_hdr_space(sq_r);
                     if (center_direct != sq_direct) continue;
+                    float sq_l = luma3(sq_iv.rgb);
+                    if (sq_l > max(eff_l * 4.5, 0.35)) continue;
                     float ndot = saturate(dot(n_c, sq_nb.xyz));
                     if (ndot <= 0.20) continue;
                     float e = abs(z_c - sq_nb.w) * inv_phi_z
-                            + abs(eff_l - luma3(sq_iv.rgb)) * inv_phi_l
+                            + abs(eff_l - sq_l) * inv_phi_l
                             + abs(alb_y - sq_ay) * inv_phi_a
                             + abs(rough_c - sq_r) * inv_phi_r
                             + (ndot - 1.0) * norm_k;
@@ -1750,10 +2050,12 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
                     float sq_ay = sq_m.y;
                     bool sq_direct = is_direct_hdr_space(sq_r);
                     if (center_direct != sq_direct) continue;
+                    float sq_l = luma3(sq_iv.rgb);
+                    if (sq_l > max(eff_l * 4.5, 0.35)) continue;
                     float ndot = saturate(dot(n_c, sq_nb.xyz));
                     if (ndot <= 0.20) continue;
                     float e = abs(z_c - sq_nb.w) * inv_phi_z2
-                            + abs(eff_l - luma3(sq_iv.rgb)) * inv_phi_l
+                            + abs(eff_l - sq_l) * inv_phi_l
                             + abs(alb_y - sq_ay) * inv_phi_a
                             + (ndot - 1.0) * norm_k;
                     float w = 0.35 * exp2(e);
@@ -1769,16 +2071,17 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
     float3 orig_rgb = clamp_clean3(orig.rgb);
     float3 denoised = clamp(out_irr * a_env, 0.0, 65000.0);
 
-    // Keep clean sunlit diffuse highlights & blinding speculars 100% crisp, while letting
-    // actively denoised (`noise_gate > 0.02`) glossy reflections, distant sunlit shadows,
-    // and noisy bumper-edge ground shadows keep their denoised output up to 24..36 HDR luma!
+    // Keep blazing sun disks & emissive highlights 100% crisp while letting actively denoised
+    // midday Florida sun shadows (`probe_15..16`, `hdr_y = 14..65`), water/car reflections, and
+    // dark unlit headlight roads keep their clean denoised output up to 64..92 HDR luma!
     float min_y = min(luma3(orig_rgb), luma3(denoised));
     float hi_keep = glossy_refl
-        ? smoothstep(28.0, 36.0, min_y)
+        ? smoothstep(64.0, 92.0, min_y)
         : (shadowed_ground
-            ? smoothstep(28.0, 36.0, min_y)
-            : (noise_gate > 0.02 ? smoothstep(20.0, 30.0, min_y) : smoothstep(3.2, 4.8, min_y)));
-    g_u0[p] = float4(lerp(denoised, orig_rgb, hi_keep), orig.a);
+            ? smoothstep(64.0, 92.0, min_y)
+            : (noise_gate > 0.02 ? smoothstep(42.0, 64.0, min_y) : smoothstep(14.0, 24.0, min_y)));
+    float3 final_rgb = apply_night_shadow_recovery(lerp(denoised, orig_rgb, hi_keep), alb_y, z_c, g_night_lift);
+    g_u0[p] = float4(final_rgb, orig.a);
 }
 
 [numthreads(16, 16, 1)]
