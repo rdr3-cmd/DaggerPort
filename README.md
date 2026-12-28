@@ -1,15 +1,19 @@
 # DaggerPort
 
-**DaggerPort** is a high-performance Windows DirectX 12 compatibility runtime and desktop launcher built in **Rust** and **C# WPF**. It translates console DirectX 12 graphics, DXIL shaders, DirectStorage I/O, audio, and controller/PC input directly to modern Windows PCs across **NVIDIA**, **AMD**, and **Intel** GPUs — with native ultrawide support, dedicated real-time RT/shadow denoising, AI upscaling, VBlank-paced Frame Generation, and an automatic hardware-aware launcher.
+**English** | **[فارسی (Persian Documentation)](README.fa.md)**
+
+**DaggerPort v2.3** is a high-performance Windows DirectX 12 compatibility runtime and desktop launcher built in **Rust** and **C# WPF**. It translates console DirectX 12 graphics, DXIL shaders, DirectStorage I/O, audio, and controller/PC input directly to modern Windows PCs across **NVIDIA**, **AMD**, and **Intel** GPUs — with native ultrawide support, hardware-exact ocean & underwater rendering, dedicated real-time RT/shadow denoising, AI upscaling, VBlank-paced Frame Generation, an in-game F10 frosted-glass settings overlay, and an automatic hardware-aware launcher.
 
 ---
 
 ## Key Features
 
-### Graphics, Denoising & Visual Stability Pipeline
-- **Dagger SVGF v3.4 Dedicated G-Buffer Denoiser (`svgf.hlsl`):** Dual-PSO (`main_pass0` 18×18 LDS, `main_pass1` 20×20 LDS) fused HDR sanitizer and G-Buffer-guided spatiotemporal denoiser (~1.0 ms GPU cost) with fast Chilliant cubic gamma, 16-tap diamond+corner spatial filter, 4-tap coarse night-hole rejection, reactive smoke/exhaust/particle protection, and isolated night-firefly suppression while keeping headlights, streetlights, vehicles, and indoor surfaces completely clean.
-- **Adaptive HDR Deep-Shadow Recovery & Night Visibility (`sharpen.rs`):** Zero-FPS-cost linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`, default `1.25`) paired with `dark_edges = off`, `vignette = off`, and `gamma = 17` so unlit roads, buildings, trees, and skies outside bright lights at night stay cleanly visible without washing out pure blacks or over-brightening daytime scenes.
-- **Wheel Motion Stabilizer (`wheel_stabilizer.hlsl`):** Stabilizes spinning vehicle tire and rim motion vectors to rigid-body velocity prior to SVGF, DLSS, and Frame Generation — eliminating wheel blur, ghosting, and noise in motion.
+### Graphics, Ocean/Underwater, Denoising & Visual Stability Pipeline
+- **Ocean & Underwater Overhaul (`water_surface.rs`, `926c46bab3b86bd6`):** Hardware-exact water surface depth capture from the title's water ray prepass bypasses SVGF filtering on water pixels so ocean waves, troughs, sea foam, sun sparkles, reflections, and underwater caustics render crystal-clear; full `cellBegin..cellEnd` froxel boundary coverage eliminates underwater volumetric gaps on ultrawide (`3440×1440`) and standard displays.
+- **Dagger SVGF v3.4 Dedicated G-Buffer Denoiser (`svgf.hlsl`):** Dual-PSO (`main_pass0` 18×18 LDS, `main_pass1` 20×20 LDS) fused HDR sanitizer and G-Buffer-guided spatiotemporal denoiser (~1.0 ms GPU cost) with fast Chilliant cubic gamma, 16-tap diamond+corner spatial filter, 4-tap coarse night-hole rejection, reactive smoke/exhaust/particle protection, exact water-mask bypass, and isolated night-firefly suppression while keeping headlights, streetlights, vehicles, and indoor surfaces completely clean.
+- **Smooth Lamp Shadows & Headlight Optics (`b1eb5db361c10621`, `d4f7cbbbf181e452`):** Up to 49/81-tap smooth local light shadows, road headlight moire-ring elimination, and recording-time 3-table hair colour & strand-width snapshotting (`hairtables.rs`).
+- **Adaptive HDR Deep-Shadow Recovery & Night Visibility (`sharpen.rs`):** Zero-FPS-cost linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`) paired with `dark_edges = off` and `vignette = off` so unlit roads, buildings, trees, and skies outside bright lights at night stay cleanly visible without washing out pure blacks or over-brightening daytime scenes.
+- **Wheel Motion Stabilizer v5 (`wheel_stabilizer.hlsl`):** Stabilizes spinning vehicle tire and rim motion vectors to rigid-body velocity prior to SVGF, DLSS, and Frame Generation — eliminating wheel blur and ghosting with zero false positives on sprinting characters or flat vehicle walls.
 - **Temporal Shadow Noise Filter & Glint Reduction (`shadowfix.hlsl`):** Multi-mode sun-shadow denoiser (`Temporal`, `Spatial`, `Classic`) paired with isolated highlight glint suppression.
 - **Contact Lighting Filter:** Reduces grain and chromatic speckle in dark shadows and floor reflections under HDR upscaling, with optional motion-edge refinement.
 - **RTX Dynamic Vibrance & 0-FPS In-Game Vibrance:** Automatic NVIDIA driver profile configuration (`nvprofile`) enabling NVIDIA RTX Dynamic Vibrance on RTX GPUs (with customizable intensity & saturation), plus a built-in zero-FPS-cost shader vibrance engine (`Balanced`, `Subtle`, `Dynamic RTX-Style`, `Dynamic Vivid`) for AMD, Intel, and Lossless Scaling setups.
@@ -23,10 +27,12 @@
 - **VBlank-Paced Frame Generation (2x / 3x / 4x):**
   - Supports **NVIDIA DLSS Frame Generation** (Streamline, RTX 40/50), **AMD FSR 3.1 Frame Generation** (2x on every modern GPU), and **Intel XeSS Frame Generation** (2x on NVIDIA/AMD, up to 4x on Intel Arc).
   - Lock-free VBlank display pacer (`SCREEN` synchronized) eliminates render-thread `Present()` stalls and busy-spin CPU overhead.
-  - **FSR Interpolation Guard (`interpolation_guard.hlsl`):** Automatically repairs displaced background pixels around moving vehicles and high-contrast edges in interpolated FSR 2x frames.
+  - **FSR Interpolation Guard v6 (`interpolation_guard.hlsl`):** Eliminates ultrawide leaving-edge horizontal seams, teleported shadows, sunlit concrete cutout holes inside vehicle shadows, and dark overpass ghost bumpers via zero-bias illumination transfer, velocity-proportional feathering, and FOV-zoom stationary shadow tracking.
+  - **Camera-Cut History Preservation (`dlssfg.rs`) & 16/32-Phase DLSS Jitter Floor (`dlss.rs`):** Keeps upscaler/FG temporal stability sharp across motion and camera transitions.
 - **Lossless Scaling (LSFG 3.1) Integration (`LosslessScaling.cs`):** Optional one-click local ZIP installation or Steam executable linking, automatic `dagger.exe` profile sync, Windows HDR color-match detection, proactive 8 GB VRAM headroom reservation, and automatic mutual exclusion with in-game Frame Generation.
 
 ### High-FPS Engine & Memory Optimizations
+- **High-Priority TitleHeap Residency & 16 GB RAM Working-Set Reclaimer (`residency.rs`, `emptypages.rs`, `indirect.rs`):** Pins the core TitleHeap at `D3D12_RESIDENCY_PRIORITY_HIGH`, automatically trims idle zero-filled heap pages on 16 GB RAM systems (`DAGGER_TRIM_EMPTY_PAGES`), and clamps runaway explosion/particle compute dispatches to prevent GPU hangs/TDRs.
 - **L0 Direct In-Place VRAM Buffer Uploads (`objdirect.rs`, `shadow.rs`):** Routes spilled L0 uploaded buffers directly into CPU-mapped VRAM (`93%` written in-place), eliminating ~13 MB/frame of PCIe staging bounce and copy-queue stalls.
 - **High-Throughput ReBAR `heapfeed` & `D3DCOMPILE_OPTIMIZATION_LEVEL3`:** Expanded 4 MiB gap bridging and 512 KiB span batching on Resizable BAR GPUs (`D3D12_HEAP_TYPE_GPU_UPLOAD`), tiled-only `small_send` gating, and `-O3` runtime HLSL optimization.
 - **4 MiB Slot-Reusing Copy Slabs (`ownedslab.rs`):** Size-segregated 4 MiB copy slabs (`<= 256 KiB` and `> 256 KiB`) with COM private-data lifetime guards, GPU-fence retirement, and batched copy-queue zero-fills (`DAGGER_COPY_SLAB_REUSE`, default on). Packs live copies to ~95% density and saves ~300–450 MB of VRAM on 8 GB GPUs without kernel-committed fallback stalls.
@@ -46,9 +52,9 @@
 - **Native 1:1 PC Mouse & Keyboard (`mouselook`, `mnk`, `native_actions`):** True 1:1 mouse aiming, live `bindings.ini` hot-reloading, mouse cursor support in menus and pause map, keyboard driving (`W`/`S` throttle/brake with customizable camera auto-center), scroll-wheel weapon switching, and native PC action bindings (headlights, quick-throw, shoulder switch, swim dive, vehicle drive-by aim).
 - **PlayStation DualSense / DualShock & Xbox Controller Support:** Automatic button prompt switching (`Auto`, `Keyboard`, `Xbox`, `PlayStation`), native USB/Bluetooth HID support, adaptive triggers, light bar, and DualSense USB audio haptics.
 - **Dedicated Audio Engine:** Low-latency XMA / Opus audio decoding (`dagger-opus`) with configurable buffer size (`60–150 ms`) and high-priority audio scheduling.
-- **F9 Live Performance HUD:** Compact, low-overhead D3D12 telemetry overlay showing rendered FPS, Frame Generation total FPS, frametime graph, 1%/0.1% lows, GPU/CPU load, live VRAM breakdown, and pipeline counts.
+- **F10 In-Game Frosted-Glass Settings Panel (`overlay/glass.rs`) & F9 Performance HUD:** Modern translucent in-game settings overlay (`F10`) for live graphics/upscaling/FG adjustments without leaving the game, paired with the compact D3D12 performance HUD (`F9`) showing rendered FPS, Frame Generation total FPS, frametime graph, 1%/0.1% lows, GPU/CPU load, live VRAM breakdown, and pipeline counts.
 
-### Dagger Launcher v2.2 (Unified Configuration, Conflict Engine & Smart Hardware Tuner)
+### Dagger Launcher v2.3 (Unified Configuration, Conflict Engine & Smart Hardware Tuner)
 All graphics, engine, display, Lossless Scaling, control, gameplay, audio, and advanced settings live cleanly inside **Dagger Launcher**:
 - **Categorized Sidebar & Live Play Dashboard:** Grouped navigation (`LAUNCH`, `VISUALS & PERFORMANCE`, `SYSTEM`), live hardware badge, and a 4-card live configuration strip (`Console Profile`, `Upscaling`, `Frame Generation`, `Memory & Picture`) with one-click tab navigation.
 - **Automatic Conflict & Dependency Engine:** Mutually exclusive and irrelevant options (such as Lossless Scaling vs. in-game Frame Generation, TAAU render scale vs. DLSS/FSR/XeSS, Ray Reconstruction vs. shadow/contact filters, RTX-only controls, and Debug/GPU timings) automatically disable, gray out, and display an inline explanation badge so contradictory settings can never be enabled together.
@@ -144,6 +150,7 @@ Output binary: `DaggerLauncher.exe` (in the repository root)
 
 | Key | Action |
 |---|---|
+| `F10` | Toggle in-game Frosted-Glass Settings Overlay |
 | `F9` | Toggle Performance HUD (cycle compact / detailed / off) |
 | `F7` | Toggle First-Person Camera (and mark diagnostic frames in Debug mode) |
 | `F6` | Toggle manual mouse cursor lock / unlock |
