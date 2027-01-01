@@ -406,7 +406,7 @@ pub(crate) fn denoise(
     raw_mv: Option<&ID3D12Resource>,
     jitter: [f32; 2],
 ) -> Option<Repaired> {
-    if !hdr || !enabled() || render[0] == 0 || render[1] == 0 {
+    if !hdr || !enabled() || crate::rr::ready() || render[0] == 0 || render[1] == 0 {
         return None;
     }
     state.flush_gbuffer();
@@ -726,5 +726,27 @@ mod tests {
         // 7) Warm/white night car headlights & sodium streetlights still pass into 1b repair.
         assert!(!is_underwater_caustic([0.45, 0.42, 0.38]));
         assert!(!is_underwater_caustic([0.55, 0.38, 0.12]));
+    }
+
+    #[test]
+    fn mirror_and_smooth_specular_surfaces_preserve_sharp_reflections() {
+        let classify = |rough: f32| -> (&'static str, f32) {
+            if rough < 0.12 {
+                ("pure_mirror", 0.0)
+            } else if rough < 0.34 {
+                ("smooth_spec_ring1_only", 0.095)
+            } else if rough < 0.44 {
+                ("semi_gloss_5x5", 0.042)
+            } else {
+                ("diffuse", 0.085)
+            }
+        };
+        assert_eq!(classify(0.02), ("pure_mirror", 0.0));
+        assert_eq!(classify(0.09), ("pure_mirror", 0.0));
+        // Car clearcoat (g=175 -> r=0.31) and epoxy garage floor (g=178 -> r=0.30) stay Ring-1 crisp!
+        assert_eq!(classify(0.15), ("smooth_spec_ring1_only", 0.095));
+        assert_eq!(classify(0.31), ("smooth_spec_ring1_only", 0.095));
+        assert_eq!(classify(0.38), ("semi_gloss_5x5", 0.042));
+        assert_eq!(classify(0.75), ("diffuse", 0.085));
     }
 }

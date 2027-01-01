@@ -15,7 +15,7 @@ using Microsoft.Win32;
 static class Setup
 {
     const string AppName = "GTA Vi";
-    const string Version = "2.3";
+    const string Version = "2.4";
     const string TitleExe = "game_scarlett_master.exe";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\DaggerPort-GTAVi";
     static readonly Color Bg = Color.FromArgb(14, 10, 22), Card = Color.FromArgb(26, 20, 38), Fg = Color.FromArgb(236, 238, 243),
@@ -205,7 +205,7 @@ static class Setup
         try { Directory.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName), true); } catch { }
         try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
         // Only what setup put there (never the game's own files).
-        foreach (var name in new[] { "dagger-rs", "rs-data", "rs-cache", "logs", "D3D12", "dlss", "fsr", "streamline", "ultrawide", "shader-replace" })
+        foreach (var name in new[] { "dagger-rs", "rs-data", "rs-cache", "logs", "D3D12", "dlss", "fsr", "streamline", "mfg", "ultrawide", "shader-replace" })
             try { Directory.Delete(Path.Combine(dir, name), true); } catch { }
         foreach (var name in new[] { AppName + ".exe", "DaggerLauncher.exe", "dagger.exe", "dagger-launcher.ini", "bindings.ini", "nvngx_dlss.dll", "nvngx_dlssd.dll" })
             try { File.Delete(Path.Combine(dir, name)); } catch { }

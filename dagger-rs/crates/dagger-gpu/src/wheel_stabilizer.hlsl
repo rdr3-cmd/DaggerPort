@@ -22,7 +22,7 @@ Texture2D<float>  g_chaos   : register(t3);
 RWTexture2D<unorm float> g_chaos_out : register(u0);
 RWTexture2D<float2>      g_mv_out    : register(u1);
 
-static const float MAX_WHEEL_Z     = 0.45;  // Ignore <0.3m near-lens foliage/camera-clipping leaves
+static const float MAX_WHEEL_Z     = 0.14;  // Ignore <1.1m close-up running player characters/hair/foliage
 static const float MIN_WHEEL_Z     = 0.00065;
 static const float MAX_VALID_SPEED = 135.0; // Ignore near-plane extreme-MV foliage/sentinel spikes
 
@@ -88,9 +88,9 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
     if (flat == 0u) s_flag = 0u;
     GroupMemoryBarrierWithGroupSync();
 
-    if (tid.x < g_w && tid.y < g_h) {
+    if (tid.x < g_w && tid.y < g_h && tid.y * 5u >= g_h) {
         float z0 = g_depth.Load(int3(tid.xy, 0));
-        if (z0 > MIN_WHEEL_Z && z0 < MAX_WHEEL_Z) {
+        if (z0 > 0.0012 && z0 < MAX_WHEEL_Z) {
             InterlockedOr(s_flag, 1u);
         }
     }
@@ -130,7 +130,7 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
 
     float2 v = c.yz;
     float speed = length(v);
-    if (speed > MAX_VALID_SPEED) {
+    if (speed > MAX_VALID_SPEED || is_flat_ground(p)) {
         g_chaos_out[p] = 0.0;
         return;
     }
@@ -238,6 +238,7 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
     //        compact lower tire edge within <= 56 render px downward (never a 200px human torso
     //        or upper cargo-box wall!).
     float body_shear = 0.0;
+    bool near_road_contact = false;
     bool local_active = (curl_score > 0.0 || jump_score > 0.0 || spread_score > 0.0);
     float card_diff = 0.0;
     if (ok_l && ok_r && ok_u && ok_d) {
@@ -249,30 +250,33 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
     bool flat_panel = (!local_active && curl < 0.90 && mv_std < 1.35 && card_diff < 1.35 && is_planar_vertical_panel(p, hi));
 
     if (!flat_panel && (speed > 2.0 || local_active)) {
-        // Verify compact lower tire/road boundary when no direct 3x3 rotational curl/spread is present.
-        bool near_wheel_base = local_active || (card_diff > 1.45);
-        if (!near_wheel_base) {
-            static const int DOWN_Y[4] = { 12, 24, 38, 54 };
-            [unroll] for (int d = 0; d < 4; ++d) {
-                int2 b = clamp(p + int2(0, DOWN_Y[d]), int2(0, 0), hi);
-                float zb = g_depth.Load(int3(b, 0));
-                if (zb > MIN_WHEEL_Z && zb < MAX_WHEEL_Z) {
-                    float dz_b = abs(zb - z) * inv_z;
-                    // Tire touches ground at matching depth (< 0.14), or hits lower road/wheel-arch discontinuity.
-                    if (is_sloped_ground(b) && dz_b < 0.14) {
+        // Verify compact lower tire/road boundary (real tires touch the road within <= 42 render px
+        // or show opposing top/bottom spin at matching depth — running human hair/arms/torso do NOT!).
+        bool near_wheel_base = false;
+        static const int DOWN_Y[4] = { 10, 20, 32, 42 };
+        [unroll] for (int d = 0; d < 4; ++d) {
+            int2 b = clamp(p + int2(0, DOWN_Y[d]), int2(0, 0), hi);
+            float zb = g_depth.Load(int3(b, 0));
+            if (zb > MIN_WHEEL_Z && zb < MAX_WHEEL_Z) {
+                float dz_b = abs(zb - z) * inv_z;
+                // Tire touches road/sidewalk at matching depth (< 0.12).
+                if (is_sloped_ground(b) && dz_b < 0.12) {
+                    near_road_contact = true;
+                    near_wheel_base = true;
+                    break;
+                }
+                if (dz_b < 0.060) {
+                    float2 vb = load_mv_px(b, hi);
+                    // Opposite tangential spin between upper and lower halves of the wheel.
+                    if (length(vb - v) > max(5.0, speed * 0.40)) {
                         near_wheel_base = true;
                         break;
                     }
-                    if (dz_b < 0.065) {
-                        float2 vb = load_mv_px(b, hi);
-                        // Opposite tangential spin between upper and lower halves of the wheel!
-                        if (length(vb - v) > max(4.5, speed * 0.35)) {
-                            near_wheel_base = true;
-                            break;
-                        }
-                    }
                 }
             }
+        }
+        if (!near_wheel_base && local_active && z < 0.065) {
+            near_wheel_base = true;
         }
 
         if (near_wheel_base) {
@@ -294,7 +298,7 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
                     limit = 16;
                 }
                 int2 q = p + UP_OFFS[i];
-                if (q.x < 2 || q.y < 2 || q.x > hi.x - 2 || q.y > hi.y - 2) continue;
+                if (q.x < 6 || q.y < 2 || q.x > hi.x - 6 || q.y > hi.y - 2) continue;
                 float zq = g_depth.Load(int3(q, 0));
                 if (!(zq > 0.0012 && zq < MAX_WHEEL_Z && abs(zq - z) * inv_z < 0.068)) continue;
                 float2 vq = load_mv_px(q, hi);
@@ -317,17 +321,35 @@ void run_detect(uint3 tid, uint3 lane, uint3 group) {
                         if (lin_err < diff * 0.26) continue;
                     }
                 }
-                float2 vql = load_mv_px(q + int2(-2, 0), hi);
-                float2 vqr = load_mv_px(q + int2(2, 0), hi);
-                if (length(vqr - vql) < 1.8) {
-                    body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.8, diff));
-                    if (body_shear >= 0.95) break;
+                // Rigid horizontal vehicle-panel check (+/-6 px span at matching depth & coherent MV):
+                // rejects narrow/deforming human shoulders, arms, legs & curly hair (`snap_06`!).
+                float zql = g_depth.Load(int3(q + int2(-6, 0), 0));
+                float zqr = g_depth.Load(int3(q + int2( 6, 0), 0));
+                if (abs(zql - zq) * inv_z < 0.055 && abs(zqr - zq) * inv_z < 0.055) {
+                    float2 vql = load_mv_px(q + int2(-6, 0), hi);
+                    float2 vqr = load_mv_px(q + int2( 6, 0), hi);
+                    if (length(vqr - vql) < 1.6 && length(vql - vq) < 1.4 && length(vqr - vq) < 1.4) {
+                        body_shear = max(body_shear, smoothstep(shear_thr, shear_thr + 3.8, diff));
+                        if (body_shear >= 0.95) break;
+                    }
                 }
             }
         }
+        // Only emit wheel chaos when physically anchored to a rigid vehicle fender OR road contact
+        // (prevents sprinting/turning character limbs & hair in `snap_04..08` from ever firing!).
+        if (body_shear <= 0.0 && !near_road_contact) {
+            g_chaos_out[p] = 0.0;
+            return;
+        }
+    } else {
+        g_chaos_out[p] = 0.0;
+        return;
     }
 
-    g_chaos_out[p] = saturate(max(max(curl_score, jump_score), max(spread_score, body_shear)));
+    float local_w = (body_shear > 0.0 || near_road_contact)
+        ? max(max(curl_score, jump_score), spread_score)
+        : 0.0;
+    g_chaos_out[p] = saturate(max(local_w, body_shear));
 }
 
 void run_stabilize(uint3 tid, uint3 lane, uint3 group) {

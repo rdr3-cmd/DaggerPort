@@ -396,7 +396,10 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             float3 lobeRGB = max(-hitMin, hitMax);
 
             // RCAS limit: 0.25 - 1/16 = 0.1875.
-            float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+            // Fade sharpening smoothly on hyper-bright emissives (rear brake LEDs / headlights)
+            // so high-HDR light bars never develop 1.25x ringing halos before bloom.
+            float emissive_damp = 1.0 - smoothstep(4.5, 14.0, max_lin);
+            float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz * emissive_damp;
             float3 outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
 #endif
             if (dyn_vib) {
@@ -512,14 +515,14 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
             w = saturate(wl + (w - wl) * (1.0 + boost));
             o = from_work(w, peak_lin * 1.15 + 0.1);
         } else {
-            // Classic vibrance with dark-night shadow guard so dim foliage/water never
-            // amplifies chroma noise while daytime and lit scenes stay vibrant.
+            // Classic vibrance with dark-night shadow guard AND bright emissive highlight guard
+            // so dim foliage never amplifies chroma noise and intense brake lights never clip neon-red.
             float mx = max3(o);
             float mn = min(o.r, min(o.g, o.b));
             if (mx - mn > 1e-5) {
                 float sat = (mx - mn) * rcp(mx);
                 float l = dot(o, float3(0.2126, 0.7152, 0.0722));
-                float lum_guard = smoothstep(0.008, 0.06, l);
+                float lum_guard = smoothstep(0.008, 0.06, l) * (1.0 - smoothstep(1.8, 5.5, l));
                 o = max(l + (o - l) * (1.0 + g_vibrance * (1.0 - sat) * lum_guard), 0.0);
             }
 #if !SHARPEN_HDR
@@ -527,6 +530,23 @@ void main(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 
 #endif
         }
     }
+#if SHARPEN_HDR
+    // Smooth Emissive Red Brake-Light Highlight Roll-Off:
+    // Strictly targets hyper-intense pure-red vehicle brake LED spikes (`o.r > 5.0` and
+    // `o.r > max(o.g, o.b) * 2.4`), compressing blinding 15..160 linear red spikes softly
+    // before GTA VI's bloom pass while leaving red car paint (`o.r < 3.5`), white headlights,
+    // yellow streetlights, sun, and daytime colors 100% untouched!
+    if (o.r > 5.0) {
+        float gb_max = max(o.g, o.b);
+        float red_dom = smoothstep(2.1, 3.0, o.r * rcp(max(gb_max, 0.05)));
+        if (red_dom > 0.001) {
+            float excess = o.r - 5.0;
+            float target_r = 5.0 + excess * rcp(1.0 + excess * 0.16);
+            float scale_r = lerp(1.0, target_r * rcp(o.r), red_dom);
+            o *= scale_r;
+        }
+    }
+#endif
     g_dst[pos] = float4(o, center.a);
 }
 "#;

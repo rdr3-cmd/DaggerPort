@@ -2221,10 +2221,10 @@ pub(crate) fn submission() {
 const COMPACT_MOST_BYTES: u64 = 2 << 20;
 const COMPACT_MOST_TEXTURES: usize = 2;
 /// Proactive per-pass budget between target and budget (`used > target`):
-/// drains fragmented D3D12MA slack before VRAM crosses into DXGI spillover
-/// or triggers level-2/3 distant texture thinning.
-const COMPACT_CARD_OVER_BYTES: u64 = 6 << 20;
-const COMPACT_CARD_OVER_TEXTURES: usize = 6;
+/// gently drains fragmented D3D12MA slack before VRAM crosses into DXGI
+/// spillover without stalling `prep_send_ms` during heavy city driving.
+const COMPACT_CARD_OVER_BYTES: u64 = 3 << 20;
+const COMPACT_CARD_OVER_TEXTURES: usize = 3;
 /// Higher per-pass budget only while actively exceeding the DXGI hardware VRAM
 /// budget (`used > budget`), draining stranded D3D12MA heaps quickly enough to
 /// clear PCIe spillover without stalling the GPU copy queue.
@@ -2277,6 +2277,23 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
+/// Emergency OOM reclaim: drops all kept (unused) mip textures if `MIPS` lock
+/// is immediately available (`try_lock`, never blocks or deadlocks).
+pub(crate) fn trim_kept_now() -> u64 {
+    let Ok(mut guard) = MIPS.try_lock() else {
+        return 0;
+    };
+    let Some(m) = guard.as_mut() else {
+        return 0;
+    };
+    let frame = crate::frame::current();
+    let mut freed = 0u64;
+    while let Some(bytes) = m.store.drop_oldest(frame) {
+        freed = freed.saturating_add(bytes);
+    }
+    freed
+}
+
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
@@ -2288,11 +2305,23 @@ fn check_compaction() {
     });
     let card_figs = crate::cardmem::figures();
     let figures = card_figs.map(|f| (f.used, f.target()));
-    let over_budget = card_figs.is_some_and(|f| f.used > f.budget);
+    // Trigger aggressive 6-frame emergency compaction ONLY on real DXGI hardware
+    // spillover (`cardmem::over_budget()`), never when crossing an internal soft cap.
+    let over_budget = crate::cardmem::over_budget();
     let tight = crate::cardmem::tight_budget();
     // Stay below target smoothly without running compaction passes while still
     // hundreds of MB under the DXGI budget during heavy city driving.
-    let margin = if tight { 256 << 20 } else { 192 << 20 };
+    // When Smart Auto VRAM Tuner is active (already maintaining dynamic headroom
+    // below Windows DXGI), only scan when within 96 MiB of target so `prep_send_ms`
+    // avoids fruitless D3D12MA heap walks on 6-8 GB GPUs.
+    let auto_vram = crate::cardmem::auto_tuner_info().is_some();
+    let margin = if auto_vram {
+        96 << 20
+    } else if tight {
+        256 << 20
+    } else {
+        192 << 20
+    };
     let Some(card_over) = compaction_pressure_margin(figures, always, margin) else { return };
     // Always honor cooldown even when `card_over` is true: running full slot
     // scans + D3D12MA relocations on every single frame spams `prep_send_ms`
@@ -2312,7 +2341,7 @@ fn check_compaction() {
     };
     if !wanted {
         if !always {
-            NEXT_SCAN.store(frame.saturating_add(30), Relaxed);
+            NEXT_SCAN.store(frame.saturating_add(if auto_vram { 60 } else { 30 }), Relaxed);
         }
         return;
     }
@@ -2355,7 +2384,15 @@ fn check_compaction() {
                 // actively over DXGI budget, 12 frames between target and budget
                 // so D3D12MA slack clears proactively before spillover, 36 frames
                 // while safely below target).
-                let pace = if over_budget { 6 } else if card_over { 12 } else { 36 };
+                let pace = if over_budget {
+                    6
+                } else if card_over {
+                    if auto_vram { 48 } else { 18 }
+                } else if auto_vram {
+                    72
+                } else {
+                    36
+                };
                 NEXT_SCAN.store(frame.saturating_add(pace), Relaxed);
             }
         }

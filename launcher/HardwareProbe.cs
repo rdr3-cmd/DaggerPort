@@ -699,9 +699,10 @@ namespace Dagger.Launcher
             }
 
             // Frame Generation: check ACTUAL installed DLLs (never pick DLSS FG without Streamline DLLs!).
-            if (hw.IsNvidiaRtx && hw.HasDlssFg && hw.HasMfgUnlocker && vram >= 7500)
+            // Default NVIDIA RTX 20/30/40/50 cards to Streamline DLSS FG + MFG Unlocker when present.
+            if (hw.IsNvidiaRtx && hw.HasDlssFg && hw.HasMfgUnlocker && vram >= 5500)
             {
-                r.FrameGeneration = hw.RefreshHz >= 90 ? "3x" : "2x";
+                r.FrameGeneration = (vram >= 7500 && gpuScore >= 55 && hw.RefreshHz >= 120) ? "3x" : "2x";
                 r.FrameGenerator = "dlss";
                 r.MfgUnlocker = "1";
             }

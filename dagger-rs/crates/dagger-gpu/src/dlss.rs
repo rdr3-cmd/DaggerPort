@@ -1942,9 +1942,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 )
             });
         let sanitized_color = svgf_repaired.or_else(|| {
-            // When SVGF is active on gameplay frames, skip permanently allocating hdrfix's
-            // separate 15 MB VRAM scratch pool on rare G-buffer-less menu/transition frames.
-            if crate::svgf::enabled() && compatible {
+            // When SVGF is active on gameplay frames (and RR is off), skip permanently
+            // allocating hdrfix's separate 15 MB VRAM scratch pool on rare G-buffer-less
+            // menu/transition frames. When RR is active, let hdrfix sanitize NaN/Inf cleanly.
+            if crate::svgf::enabled() && !crate::rr::ready() && compatible {
                 return None;
             }
             color_res

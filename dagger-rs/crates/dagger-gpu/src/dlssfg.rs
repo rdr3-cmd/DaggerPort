@@ -255,7 +255,10 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    let next = count.min(MOST_GENERATED);
+    if ASKED.swap(next, Relaxed) != next {
+        crate::streamline::clear_stepped_down();
+    }
     wanted().1
 }
 
@@ -2004,22 +2007,38 @@ fn streamline_frame(
         p.reap();
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
+    static SL_UNTAGGED_STREAK: AtomicU32 = AtomicU32::new(0);
+    const SL_TAG_DROP_GRACE: u32 = 2;
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         *earlier = None;
+        SL_UNTAGGED_STREAK.store(0, Relaxed);
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
         crate::streamline::dlssg(false, count);
         false
     };
+    let transient_skip = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+        let streak = SL_UNTAGGED_STREAK.fetch_add(1, Relaxed) + 1;
+        if SL_WAS_ON.load(Relaxed) && streak <= SL_TAG_DROP_GRACE {
+            // Hold DLSS-G armed across 1-2 frame transient blips so MFGUnlocker
+            // Ampere/Turing flip-metering does not tear down and re-arm, while
+            // clearing `earlier` so the next tagged frame sends `reset = 1`.
+            counter.fetch_add(1, Relaxed);
+            *earlier = None;
+            return false;
+        }
+        off(earlier, counter, reason)
+    };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(inputs) = inputs else { return transient_skip(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA, "no_camera");
+        return transient_skip(&mut earlier, &NO_CAMERA, "no_camera");
     };
+    SL_UNTAGGED_STREAK.store(0, Relaxed);
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
         // match none.

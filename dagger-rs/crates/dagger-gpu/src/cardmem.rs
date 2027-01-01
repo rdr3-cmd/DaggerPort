@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod commit;
 pub(crate) mod placeline;
+pub(crate) mod reserve;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -94,8 +96,226 @@ pub(crate) fn class(pool: Pool) -> Class {
     }
 }
 
-/// The budget the launch asked for, in bytes; 0: the system's.
+/// The budget the launch asked for, in bytes; 0: the system's (Smart Auto VRAM Tuner).
 static ASKED: AtomicU64 = AtomicU64::new(0);
+/// Published live Smart Auto VRAM state for lock-free F9 HUD & log reads:
+/// `0` = manual/inactive, otherwise `(effective_budget_mb << 32) | cushion_mb`.
+static AUTO_STATUS: AtomicU64 = AtomicU64::new(0);
+
+fn auto_vram_env() -> Option<bool> {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("DAGGER_VRAM_AUTO").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => Some(false),
+        Ok("1") | Ok("on") | Ok("true") => Some(true),
+        _ => None,
+    })
+}
+
+/// Optional extra headroom (in bytes) reserved for external DXGI consumers
+/// (e.g. Lossless Scaling or external FG overlays) when Smart Auto VRAM is active.
+fn auto_extra_reserve() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        std::env::var("DAGGER_VRAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.min(1024) << 20)
+    })
+}
+
+/// Returns `(effective_budget_bytes, cushion_bytes)` when the Smart Auto VRAM Tuner is active.
+pub(crate) fn auto_tuner_info() -> Option<(u64, u64)> {
+    let packed = AUTO_STATUS.load(Relaxed);
+    if packed == 0 {
+        return None;
+    }
+    Some(((packed >> 32) << 20, (packed & 0xFFFF_FFFF) << 20))
+}
+
+/// Closed-loop velocity-aware adaptive VRAM budget controller.
+///
+/// Replaces static `--card-budget` caps (which either starve 8 GB GPUs into
+/// constant texture-compaction stutter when set too low, or spill into WDDM PCIe
+/// paging on sudden city spikes when left unguarded):
+/// - **Calm expansion:** smoothly relaxes cushion down to 224 MiB below the live
+///   Windows DXGI budget (~6900-7000 MB on an 8 GB RTX 3060 Ti), keeping hot
+///   textures, copies, and shadow buffers in full-speed GDDR6.
+/// - **Anti-thrash relief:** if `reclaiming` fires while real DXGI still has
+///   >=384 MiB free, immediately relaxes cushion so self-inflicted compaction
+///   never hurts FPS.
+/// - **Predictive velocity + spill guard:** reacts within 0.25-1.0s to rapid
+///   VRAM growth (>80 MiB/s), imminent DXGI saturation, or live DWM budget drops
+///   by smoothly tightening cushion ahead of PCIe spillover.
+/// - **Bounce damping:** doubles the calm wait (`2s -> 4s -> 8s -> 16s`) after
+///   rapid reversals so the budget never oscillates.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AutoBudget {
+    initialized: bool,
+    cushion: u64,
+    prev_used: u64,
+    prev_system: u64,
+    slope_bps: f64,
+    calm_secs: f32,
+    thrash_secs: f32,
+    since_relax_secs: f32,
+    bounces: u32,
+}
+
+impl AutoBudget {
+    const NEW: AutoBudget = AutoBudget {
+        initialized: false,
+        cushion: 384 << 20,
+        prev_used: 0,
+        prev_system: 0,
+        slope_bps: 0.0,
+        calm_secs: 0.0,
+        thrash_secs: 0.0,
+        since_relax_secs: 60.0,
+        bounces: 0,
+    };
+
+    const MIB: u64 = 1 << 20;
+    const STEP_INTERVAL_SECS: f32 = 0.20;
+    const SPILL_ZONE: u64 = 96 * Self::MIB;
+    const DWM_DROP_TRIGGER: u64 = 96 * Self::MIB;
+    const CALM_FREE_FLOOR: u64 = 224 * Self::MIB;
+    const FAST_GROWTH_BPS: f64 = (80 * Self::MIB) as f64;
+    const CALM_SLOPE_MAX_BPS: f64 = (24 * Self::MIB) as f64;
+    const THRASH_SLOPE_MAX_BPS: f64 = (32 * Self::MIB) as f64;
+    const BOUNCE_WINDOW_SECS: f32 = 8.0;
+    const CALM_DECAY_SECS: f32 = 12.0;
+    const MAX_BOUNCES: u32 = 3;
+
+    fn bounds(system: u64, extra_reserve: u64) -> (u64, u64, u64) {
+        let (base_min, base_start, base_max) = if system < SHARE_UNDER {
+            // Keep max cushion tightly bounded on 6-8 GB GPUs (512 MiB base, <=704 MiB with
+            // reserve) so AutoBudget never drops target 1+ GB below live GDDR6 usage and locks
+            // `reclaiming = true` into endless texture-compaction churn.
+            (192 * Self::MIB, 320 * Self::MIB, 512 * Self::MIB)
+        } else {
+            (256 * Self::MIB, 384 * Self::MIB, 768 * Self::MIB)
+        };
+        let extra = extra_reserve.min(192 * Self::MIB);
+        let hard_max = (system * 3 / 10).max(base_min);
+        let min_c = base_min.saturating_add(extra / 2).min(hard_max);
+        let max_c = base_max.saturating_add(extra).min(hard_max).max(min_c);
+        let start_c = base_start.saturating_add(extra / 2).clamp(min_c, max_c);
+        (min_c, start_c, max_c)
+    }
+
+    fn effective(&self, system: u64) -> u64 {
+        let floor = (system * 7) / 10;
+        system.saturating_sub(self.cushion).max(floor)
+    }
+
+    /// Updates dynamic cushion for elapsed `dt_secs` and returns the tuned budget in bytes.
+    #[cfg(test)]
+    pub(crate) fn step(
+        &mut self,
+        system: u64,
+        used: u64,
+        reclaiming: bool,
+        dt_secs: f32,
+        extra_reserve: u64,
+    ) -> u64 {
+        self.step_with_drops(system, used, reclaiming, 0.0, dt_secs, extra_reserve)
+    }
+
+    pub(crate) fn step_with_drops(
+        &mut self,
+        system: u64,
+        used: u64,
+        reclaiming: bool,
+        kept_drops_per_sec: f64,
+        dt_secs: f32,
+        extra_reserve: u64,
+    ) -> u64 {
+        if system == 0 {
+            return 0;
+        }
+        let (min_c, start_c, max_c) = Self::bounds(system, extra_reserve);
+        if !self.initialized {
+            self.initialized = true;
+            self.cushion = start_c;
+            self.prev_used = used;
+            self.prev_system = system;
+            self.slope_bps = 0.0;
+            return self.effective(system);
+        }
+        if dt_secs < Self::STEP_INTERVAL_SECS {
+            return self.effective(system);
+        }
+        let dt = dt_secs.clamp(Self::STEP_INTERVAL_SECS, 1.0);
+        let dt64 = f64::from(dt);
+        let inst_slope = ((used as i128 - self.prev_used as i128) as f64 / dt64)
+            .clamp(-((512 * Self::MIB) as f64), (1024 * Self::MIB) as f64);
+        self.slope_bps = self.slope_bps * 0.65 + inst_slope * 0.35;
+        let system_drop = self.prev_system.saturating_sub(system);
+        self.prev_used = used;
+        self.prev_system = system;
+        self.since_relax_secs = (self.since_relax_secs + dt).min(120.0);
+        self.cushion = self.cushion.clamp(min_c, max_c);
+
+        let curr_budget = self.effective(system);
+        let hw_free = system.saturating_sub(used);
+        let projected_used = (used as f64 + self.slope_bps.max(0.0) * 1.5) as u64;
+
+        let spill_imminent = hw_free < Self::SPILL_ZONE || system_drop >= Self::DWM_DROP_TRIGGER;
+        let fast_surge = self.slope_bps > Self::FAST_GROWTH_BPS && projected_used > curr_budget;
+
+        if spill_imminent {
+            let delta = ((128.0 * Self::MIB as f64) * dt64) as u64;
+            let next = self.cushion.saturating_add(delta).min(max_c);
+            if next > self.cushion && self.since_relax_secs <= Self::BOUNCE_WINDOW_SECS {
+                self.bounces = (self.bounces + 1).min(Self::MAX_BOUNCES);
+            }
+            self.cushion = next;
+            self.calm_secs = 0.0;
+            self.thrash_secs = 0.0;
+        } else if fast_surge {
+            let delta = ((64.0 * Self::MIB as f64) * dt64) as u64;
+            let next = self.cushion.saturating_add(delta).min(max_c);
+            if next > self.cushion && self.since_relax_secs <= Self::BOUNCE_WINDOW_SECS {
+                self.bounces = (self.bounces + 1).min(Self::MAX_BOUNCES);
+            }
+            self.cushion = next;
+            self.calm_secs = 0.0;
+            self.thrash_secs = 0.0;
+        } else if (reclaiming || kept_drops_per_sec > 25.0)
+            && hw_free >= Self::CALM_FREE_FLOOR
+            && self.slope_bps <= Self::THRASH_SLOPE_MAX_BPS
+        {
+            // Self-inflicted compaction/reclaim or kept-texture eviction churn while DXGI
+            // still has >=224 MiB of free GDDR6: relax cushion smoothly so FPS recovers!
+            self.thrash_secs += dt;
+            if self.thrash_secs >= 0.60 && self.cushion > min_c {
+                let rate = if kept_drops_per_sec > 80.0 { 96.0 } else { 64.0 };
+                let delta = ((rate * Self::MIB as f64) * dt64) as u64;
+                self.cushion = self.cushion.saturating_sub(delta).max(min_c);
+                self.since_relax_secs = 0.0;
+            }
+        } else if hw_free >= Self::CALM_FREE_FLOOR && self.slope_bps <= Self::CALM_SLOPE_MAX_BPS {
+            self.thrash_secs = 0.0;
+            self.calm_secs += dt;
+            let wait = 2.0 * f32::from(1u16 << self.bounces);
+            if self.calm_secs >= wait && self.cushion > min_c {
+                let delta = ((32.0 * Self::MIB as f64) * dt64) as u64;
+                self.cushion = self.cushion.saturating_sub(delta).max(min_c);
+                self.since_relax_secs = 0.0;
+            }
+            if self.calm_secs >= Self::CALM_DECAY_SECS && self.bounces > 0 {
+                self.bounces -= 1;
+                self.calm_secs = 0.0;
+            }
+        } else {
+            // Neutral deadband: hold cushion steady with zero oscillation.
+            self.thrash_secs = 0.0;
+            self.calm_secs = (self.calm_secs - dt * 0.5).max(0.0);
+        }
+
+        self.effective(system)
+    }
+}
 
 /// The launch names a budget of the card's memory (`dagger run
 /// --card-budget`), in bytes: it takes the place of the system's where it
@@ -104,7 +324,17 @@ pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+    } else if auto_vram_env() != Some(false) {
+        tracing::info!(
+            extra_reserve_mb = auto_extra_reserve() >> 20,
+            "card memory: Smart Auto VRAM Tuner active (dynamic DXGI headroom)"
+        );
     }
+}
+
+/// Manual `--card-budget` cap in bytes, or 0 when Smart Auto VRAM Tuner is active.
+pub(crate) fn asked_budget() -> u64 {
+    ASKED.load(Relaxed)
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -188,9 +418,21 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     placed: u64,
+    auto: AutoBudget,
+    auto_at: Option<Instant>,
+    auto_prev_drops: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0,
+    at: None,
+    figures: None,
+    heaps: 0,
+    placed: 0,
+    auto: AutoBudget::NEW,
+    auto_at: None,
+    auto_prev_drops: 0,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -207,19 +449,46 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let now = Instant::now();
+    let use_auto = match auto_vram_env() {
+        Some(true) => true,
+        Some(false) => false,
+        None => asked == 0,
+    };
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let budget = if use_auto {
+            let dt = l.auto_at.map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+            let should_step = !l.auto.initialized || dt >= AutoBudget::STEP_INTERVAL_SECS;
+            let tuned = if should_step {
+                l.auto_at = Some(now);
+                let drops_now = COUNT[KEPT_DROPPED].load(Relaxed);
+                let delta_drops = drops_now.saturating_sub(l.auto_prev_drops);
+                l.auto_prev_drops = drops_now;
+                let drops_per_sec = if dt > 0.05 { delta_drops as f64 / f64::from(dt) } else { 0.0 };
+                l.auto.step_with_drops(system, used, reclaiming(), drops_per_sec, dt, auto_extra_reserve())
+            } else {
+                l.auto.effective(system)
+            };
+            let cap = if asked == 0 { tuned } else { tuned.min(asked) };
+            let eff_mb = (cap >> 20).max(1);
+            let cush_mb = (l.auto.cushion >> 20).min(u32::MAX as u64);
+            AUTO_STATUS.store((eff_mb << 32) | cush_mb, Relaxed);
+            cap
+        } else {
+            AUTO_STATUS.store(0, Relaxed);
+            if asked == 0 { system } else { system.min(asked) }
+        };
+        Figures { budget, system, used }
     });
     if let Some(f) = l.figures {
         TRIM_PRESSURE.store(trim_pressure(f, under_pressure()), Relaxed);
     } else {
         TRIM_PRESSURE.store(false, Relaxed);
+        AUTO_STATUS.store(0, Relaxed);
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
-    (l.frame, l.at) = (frame, Some(Instant::now()));
+    (l.frame, l.at) = (frame, Some(now));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
@@ -523,8 +792,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     let card = figures();
     let compact = compact_vram();
     // Start trimming unused allocations before the first mip downgrade.
-    // Keep a dead band so an individual heap cannot toggle the policy.
-    let margin = if reclaiming() { 384 } else { 128 };
+    // In Auto VRAM mode (which already keeps a live dynamic cushion below DXGI),
+    // use a tight deadband (`0..192 MiB` instead of `128..384 MiB`) so `reclaiming`
+    // doesn't latch on with 650+ MB of real GDDR6 free and thrash kept textures!
+    let auto_active = auto_tuner_info().is_some();
+    let margin = if auto_active {
+        if reclaiming() { 192 } else { 0 }
+    } else if reclaiming() {
+        384
+    } else {
+        128
+    };
     let reclaim = compact && card.is_some_and(|f| f.used >= f.target().saturating_sub(margin << 20));
     RECLAIMING.store(reclaim, Relaxed);
     OVER_BUDGET.store(card.is_some_and(|f| f.used > hw_budget_of(f)), Relaxed);
@@ -599,14 +877,18 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let auto_info = auto_tuner_info();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
         compact_vram = compact_vram(),
+        auto_vram = auto_info.is_some(),
+        auto_cushion_mb = auto_info.map_or(0, |(_, c)| mb(c)),
         reclaiming = reclaiming(),
-        over_budget_mb = mb(f.used.saturating_sub(f.budget)),
+        over_budget_mb = mb(f.used.saturating_sub(hw_budget_of(f))),
         card_mb = mb(f.used),
         budget_mb = mb(f.budget),
+        system_mb = mb(f.system),
         target_mb = mb(f.target()),
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
@@ -674,7 +956,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    let mfg = crate::streamline::mfg_unlocker_loaded();
+    let mfg = crate::streamline::mfg_unlocker_loaded() && crate::dlssfg::dlss_wanted();
     let high_res = crate::dlss::active_scale() >= 0.64;
     let upscaler_eff = upscaler || mfg || high_res;
     placement_cap_with_extras(f.budget, upscaler_eff, crate::console::current(), mfg, high_res)
@@ -698,7 +980,7 @@ pub(crate) fn may_place_geometry(bytes: u64, geom_on_card: u64) -> bool {
     if crate::console::current() != crate::console::Console::SeriesX {
         return f.used.saturating_add(bytes) <= f.target();
     }
-    let mfg = crate::streamline::mfg_unlocker_loaded();
+    let mfg = crate::streamline::mfg_unlocker_loaded() && crate::dlssfg::dlss_wanted();
     let scale = crate::dlss::active_scale();
     // Always cap dedicated GDDR6 Geometry on <10 GiB Series X cards so static world meshes
     // never hoard 550-880 MiB of VRAM and force Streamed Textures into level=2/3 Minecraft
@@ -821,7 +1103,7 @@ pub(crate) fn share_pool() -> bool {
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `DAGGER_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
-pub(crate) fn tight_budget() -> bool {
+pub fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
@@ -1096,5 +1378,111 @@ mod tests {
             let _ = p.step_with_policy(SOFT_OVER, false, false, false);
         }
         assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn auto_tuner_expands_on_calm_8gb_gpu_unlocking_full_gddr6() {
+        let sys = 7150u64 << 20;
+        let mut ab = AutoBudget::NEW;
+        let start = ab.step(sys, 5800 << 20, false, 0.0, 0);
+        // Starts around 6766 MB (384 MiB cushion), way healthier than a static 5800 MB cap.
+        assert!(start >= 6700 << 20 && start <= 6850 << 20, "start={} MB", start >> 20);
+        let mut cur = start;
+        for _ in 0..45 {
+            cur = ab.step(sys, 6100 << 20, false, 0.25, 0);
+        }
+        // In calm cruising with 1+ GB free, relaxes cushion down to 192 MiB (~6958 MB budget).
+        assert_eq!(cur, sys - (192 << 20), "calm 8GB budget={} MB", cur >> 20);
+    }
+
+    #[test]
+    fn auto_tuner_tightens_before_pcie_spillover_on_fast_downtown_spike() {
+        let sys = 7150u64 << 20;
+        let mut ab = AutoBudget::NEW;
+        let _ = ab.step(sys, 5800 << 20, false, 0.0, 0);
+        for _ in 0..40 {
+            let _ = ab.step(sys, 5900 << 20, false, 0.25, 0);
+        }
+        let calm_budget = ab.effective(sys);
+        // Simulate fast driving into dense downtown: +200 MiB/s surge approaching DXGI ceiling.
+        let mut used = 6400u64 << 20;
+        let mut cur = calm_budget;
+        for _ in 0..16 {
+            used = (used + (50 << 20)).min(sys - (64 << 20));
+            cur = ab.step(sys, used, false, 0.25, 0);
+        }
+        assert!(
+            cur <= calm_budget - (256 << 20),
+            "expected proactive tightening: calm={} MB, tightened={} MB",
+            calm_budget >> 20,
+            cur >> 20
+        );
+        assert!(cur >= (sys * 7) / 10, "must never collapse below 70% floor");
+    }
+
+    #[test]
+    fn auto_tuner_recovers_from_self_inflicted_reclaim_thrash() {
+        let sys = 7150u64 << 20;
+        let mut ab = AutoBudget::NEW;
+        let _ = ab.step(sys, 6840 << 20, true, 0.0, 0);
+        // Force a heavy cushion as if recovering from an earlier spike.
+        ab.cushion = 512 << 20;
+        let before = ab.effective(sys);
+        // Reclaiming is firing, yet real Windows DXGI still has 310 MB free and usage is steady!
+        let mut cur = before;
+        for _ in 0..24 {
+            cur = ab.step(sys, 6840 << 20, true, 0.25, 0);
+        }
+        assert!(
+            cur >= before + (192 << 20),
+            "anti-thrash relief must relax cushion when real GDDR6 has >=224 MB free: before={} MB, after={} MB",
+            before >> 20,
+            cur >> 20
+        );
+        // Verify cushion is strictly capped on 8 GB cards even under sustained spill.
+        for _ in 0..40 {
+            let _ = ab.step(sys, sys - (32 << 20), true, 0.25, 512 << 20);
+        }
+        assert!(ab.cushion <= (704 << 20), "cushion={} MB exceeded cap", ab.cushion >> 20);
+    }
+
+    #[test]
+    fn auto_tuner_tracks_live_dwm_budget_drops_and_recovers_cleanly() {
+        let mut ab = AutoBudget::NEW;
+        let sys_full = 7200u64 << 20;
+        let _ = ab.step(sys_full, 5800 << 20, false, 0.0, 0);
+        let init_cushion = ab.cushion;
+        // Another app (e.g. browser/OBS) steals 600 MB of VRAM -> DXGI drops to 6600 MB.
+        let sys_drop = 6600u64 << 20;
+        let dropped = ab.step(sys_drop, 5800 << 20, false, 0.25, 0);
+        assert!(ab.cushion > init_cushion, "DWM budget drop must tighten cushion immediately");
+        assert!(dropped < sys_drop - init_cushion);
+        // App closes -> DXGI returns to 7200 MB; tuner smoothly recovers full headroom.
+        let mut cur = dropped;
+        for _ in 0..60 {
+            cur = ab.step(sys_full, 5800 << 20, false, 0.25, 0);
+        }
+        assert_eq!(cur, sys_full - (192 << 20));
+    }
+
+    #[test]
+    fn auto_tuner_bounce_damping_prevents_oscillation() {
+        let sys = 7150u64 << 20;
+        let mut ab = AutoBudget::NEW;
+        let _ = ab.step(sys, 5800 << 20, false, 0.0, 0);
+        // Calm relax once so `since_relax_secs` resets to 0.
+        for _ in 0..16 {
+            let _ = ab.step(sys, 5800 << 20, false, 0.25, 0);
+        }
+        assert_eq!(ab.bounces, 0);
+        // Sudden spill right after relaxing increments bounce counter.
+        let _ = ab.step(sys, sys - (64 << 20), false, 0.25, 0);
+        assert_eq!(ab.bounces, 1);
+        // After only 2.5s calm, bounce damping (wait = 4.0s) keeps cushion steady (no ping-pong!).
+        let held = ab.cushion;
+        for _ in 0..10 {
+            let _ = ab.step(sys, 5800 << 20, false, 0.25, 0);
+        }
+        assert_eq!(ab.cushion, held, "bounce damping must hold steady before 4s wait");
     }
 }

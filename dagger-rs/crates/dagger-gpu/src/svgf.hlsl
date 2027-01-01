@@ -197,7 +197,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     float my_wz = has_water ? g_t9.Load(int3(my_q, 0)) : 0.0;
     // Reversed-Z: larger depth is nearer (water surface in front of G-buffer seafloor).
     bool is_water_px = (my_wz > 1e-5 && my_wz <= 1.0) && (my_z <= 0.0 || my_wz >= my_z * 0.999);
-    if (my_z > 0.0 || !my_clean) {
+    if ((my_z > 0.0 && !is_water_px) || !my_clean) {
         InterlockedOr(s_any_noisy, 1u);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -797,7 +797,7 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     // raising the neighbor brightness threshold to `probe_max * 0.48` so pitch-black dropout pixels inside a
     // bright headlight cone never stop on an adjacent half-dark speck (`45/255`), while strictly matching surface
     // albedo (`|ayq - alb_y| < 0.085`) so real dark manhole covers, oil stains, and road lines stay 100% crisp!
-    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y < 0.35) {
+    if (clean && react < 0.08 && z > 1e-4 && z < 0.14 && alb_y > 0.04 && hdr_y > 0.0001 && hdr_y < 0.35) {
         float4 nt_road = unpack_rgba8(s_nt[lane.y][lane.x]);
         float3 n_road = oct24_normal(nt_road.gba);
         if (n_road.z > 0.76) {
@@ -1072,6 +1072,9 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     float max_hdr_c = max(hdr.r, max(hdr.g, hdr.b));
 
     bool is_wheel = (my_wheel_w > 0.12) && (z > 0.0006);
+    // Cover mirrors (g=255), glass, chrome, car clearcoat (g=175..176 -> r=0.31), and
+    // glossy epoxy/tile floors (g=175..178 -> r=0.30..0.31) in the sharp specular regime!
+    bool is_mirror_spec = (roughness < 0.34) && (z >= 0.0012);
     bool is_glossy = (roughness < 0.44) && (z >= 0.0012);
     bool is_flat_ground = (n.z > 0.82) && (roughness >= 0.44) && (z >= 0.0012) && !is_wheel;
     bool is_closeup_char = !is_flat_ground && !is_wheel && (z > 0.028 && z < 0.28);
@@ -1272,7 +1275,8 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     //    (snap_05/06) ONLY where directional gradient across the 3x3 is low (keeping crisp shadow
     //    outlines & white road lane lines 100% untouched!).
     float nb_avg_l = (n_cnt > 1.5) ? max((l1_sum - curr_luma) * rcp(n_cnt - 1.0), 0.0) : mu_l;
-    float ground_std_thr = (hdr_y < 1.5) ? 0.036 : 0.042;
+    bool dim_night_road = is_flat_ground && (hdr_y < 1.2);
+    float ground_std_thr = dim_night_road ? 0.022 : 0.034;
     if (is_flat_ground && n_cnt >= 5.0 && hdr_rel_std > ground_std_thr && hdr_y < 80.0 && curr_luma > 1e-4) {
         float c_min = 65000.0;
         float c_max = 0.0;
@@ -1295,24 +1299,26 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             }
         }
         if (c_cnt >= 3.0) {
-            float noise_w = smoothstep(ground_std_thr, ground_std_thr + 0.085, hdr_rel_std);
-            if (curr_luma < c_min * 0.90) {
-                float target_l = lerp(c_min, nb_avg_l, 0.58);
-                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.40, 0.010))) * noise_w * 0.94;
+            float noise_w = smoothstep(ground_std_thr, ground_std_thr + 0.075, hdr_rel_std);
+            float hi_pad = dim_night_road ? 0.0005 : 0.004;
+            float clump_thr = dim_night_road ? 0.042 : 0.062;
+            if (curr_luma < c_min * 0.91) {
+                float target_l = lerp(c_min, nb_avg_l, 0.62);
+                float pull = saturate((c_min - curr_luma) * rcp(max(c_min * 0.36, 0.004))) * noise_w * 0.95;
                 irr *= lerp(1.0, max(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
-            } else if (curr_luma > c_max * 1.12 + 0.004 && hdr_y < 75.0) {
-                float target_l = lerp(c_max * 1.04, nb_avg_l, 0.52);
-                float pull = saturate((curr_luma - c_max) * rcp(max(c_max * 0.38, 0.008))) * noise_w * 0.94;
+            } else if (curr_luma > c_max * 1.10 + hi_pad && hdr_y < 75.0) {
+                float target_l = lerp(c_max * 1.03, nb_avg_l, 0.56);
+                float pull = saturate((curr_luma - c_max) * rcp(max(c_max * 0.34, 0.004))) * noise_w * 0.95;
                 irr *= lerp(1.0, min(target_l, curr_luma) * rcp(curr_luma), pull);
                 curr_luma = luma3(irr);
-            } else if (hdr_rel_std > 0.068 && n_cnt >= 6.0) {
-                // 2-px under-car noise clump softener (strictly skips monotonic crisp shadow edges).
+            } else if (hdr_rel_std > clump_thr && n_cnt >= 6.0) {
+                // 2-px under-car & night headlight noise clump softener (skips crisp lane lines).
                 float dir_grad = length(float2(c_r - c_l, c_d - c_u)) * 0.5;
-                float edge_coh = dir_grad * rcp(max(sd_l * 1.4, 0.02));
+                float edge_coh = dir_grad * rcp(max(sd_l * 1.4, 0.012));
                 float non_edge = 1.0 - smoothstep(0.65, 1.35, edge_coh);
-                if (non_edge > 0.05 && (curr_luma < nb_avg_l * 0.80 || curr_luma > nb_avg_l * 1.22)) {
-                    float clump_pull = smoothstep(0.068, 0.16, hdr_rel_std) * non_edge * 0.68;
+                if (non_edge > 0.05 && (curr_luma < nb_avg_l * 0.82 || curr_luma > nb_avg_l * 1.18)) {
+                    float clump_pull = smoothstep(clump_thr, clump_thr + 0.09, hdr_rel_std) * non_edge * (dim_night_road ? 0.78 : 0.68);
                     irr *= lerp(1.0, nb_avg_l * rcp(max(curr_luma, 1e-4)), clump_pull);
                     curr_luma = luma3(irr);
                 }
@@ -1511,14 +1517,21 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
             prev_irr = clamp(prev_irr, max(mu_rgb - clamp_pad, 0.0), mu_rgb + clamp_pad);
 
             // Temporal history caps:
-            // - Glossy car paint / chrome rims / mirrors / glass accumulate 2.2..5.2 frames
-            //   with tight clamp_k=1.35 so reflections stay smooth without smearing badges.
+            // - Smooth mirrors, glass, chrome, clearcoat car paint, and wet/polished floors
+            //   (`roughness < 0.18`) carry parallax-shifting reflected images whose motion differs
+            //   from surface MVs: cap tightly at 1.0..2.0 frames so reflections never smear!
+            // - Semi-glossy surfaces (`0.18 <= roughness < 0.44`) accumulate 2.2..4.5 frames
+            //   with tight clamp_k=1.35 so damp floors & satin panels stay clean without smearing.
             // - Fast-spinning wheels cap at 1.5 frames so rotating spokes stay 100% sharp!
             float close_f = smoothstep(0.045, 0.14, z);
-            float rough_trust = smoothstep(0.08, 0.28, roughness);
+            float rough_trust = smoothstep(0.34, 0.48, roughness);
             float max_for_z = lerp(g_max_hist, min(g_max_hist, 4.0), close_f);
-            float glossy_max = lerp(2.2, 5.2, smoothstep(0.045, 0.16, hdr_rel_std));
-            float eff_max = lerp(max(lerp(2.0, 5.0, dist_f), glossy_max), max_for_z, rough_trust);
+            float glossy_max = lerp(2.2, 4.2, smoothstep(0.055, 0.18, hdr_rel_std));
+            float eff_max = lerp(max(lerp(2.0, 4.2, dist_f), glossy_max), max_for_z, rough_trust);
+            if (is_mirror_spec) {
+                float mirror_cap = lerp(1.0, 2.2, smoothstep(0.08, 0.34, roughness));
+                eff_max = min(eff_max, mirror_cap);
+            }
             if (is_closeup_char) {
                 float char_close_f = smoothstep(0.032, 0.095, z);
                 eff_max = min(eff_max, lerp(eff_max, 3.0, char_close_f));
@@ -1569,9 +1582,13 @@ void run_pass0(uint3 tid, uint3 lane, uint3 group) {
     if (resolved_hair_checker) {
         variance *= 0.25;
     }
-    if (is_glossy && hdr_rel_std > 0.045) {
-        float gloss_noise = smoothstep(0.045, 0.145, hdr_rel_std);
-        variance = max(variance, raw_spatial_var * lerp(0.60, 1.35, gloss_noise));
+    // Only boost spatial variance on semi-glossy rough specular (`0.18 <= r < 0.44`):
+    // smooth mirrors, glass, clearcoat car paint, and wet/polished floors (`is_mirror_spec`)
+    // naturally have high spatial contrast from crisp reflected objects — never mistake
+    // reflected buildings, lights, or vehicles for 1-spp noise!
+    if (is_glossy && !is_mirror_spec && hdr_rel_std > 0.055) {
+        float gloss_noise = smoothstep(0.055, 0.165, hdr_rel_std);
+        variance = max(variance, raw_spatial_var * lerp(0.45, 1.05, gloss_noise));
     }
     float smoke_var_damp = dark_under_car_road
         ? max(smoothstep(0.55, 0.80, react), (hdr_rel_std < 0.14 ? smoke_delta * 0.55 : 0.0))
@@ -1760,37 +1777,45 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
     // + Ring-1 only so character faces, beards, hair, and eyes stay razor-sharp!
     bool shadowed_ground = flat_ground && (center_hdr_y < 130.0) && (z_c >= 0.00008) && (z_c <= 0.14);
     bool dark_headlight_road = shadowed_ground && (center_hdr_y < 1.5);
-    // Allow ALL glossy surfaces (mirrors, ceramic/wood floors, leather bags, tables, car paint,
-    // shop glass, closet frames) at ANY distance (`z_c >= 0.00008`) to use full 5x5 `glossy_refl`
-    // bilateral denoising (razor-tight normal=84..96, albedo=0.026..0.045, roughness=0.055..0.080
-    // edge-stoppers keep close-up eyes, lips, logos & chrome emblems 100% razor-sharp while
-    // eliminating blotchy 1-spp indoor RT specular noise at z=0.03..0.28, probe_03!).
+    // Separate crisp mirrors, glass, car clearcoat (g=170..255 -> r<0.34), and epoxy/polished
+    // floors from rougher satin surfaces (`0.34 <= rough_c < 0.44`):
+    // - Pure mirrors, glass windows/doors & chrome (`rough_c < 0.12`): 100% bypass Pass 1 blur!
+    // - Car clearcoat & glossy epoxy/wet floors (`0.12 <= rough_c < 0.34`): Ring-1 (3x3) ONLY
+    //   with high noise gate (0.10..0.25), tight norm_pow (112) & tight phi_l (0.45x) so car
+    //   fender reflections & floor reflections never crush highlights or bleed across body creases!
+    // - Rougher semi-gloss surfaces (`0.34 <= rough_c < 0.44`): 5x5 bilateral with tight phi_l.
     bool closeup_glossy = false;
-    bool glossy_refl = (rough_c < 0.44) && (z_c >= 0.00008) && (l_c <= 90.0);
-    bool dark_closeup_skin = is_closeup_char && !glossy_refl && (center_hdr_y < 0.85);
+    bool pure_mirror = (rough_c < 0.12) && (z_c >= 0.00008);
+    bool smooth_spec = (rough_c >= 0.12) && (rough_c < 0.34) && (z_c >= 0.00008) && (l_c <= 90.0);
+    bool glossy_refl = (rough_c >= 0.34) && (rough_c < 0.44) && (z_c >= 0.00008) && (l_c <= 90.0);
+    bool dark_closeup_skin = is_closeup_char && !glossy_refl && !smooth_spec && !pure_mirror && (center_hdr_y < 0.85);
     bool center_direct = is_direct_hdr_space(rough_c);
     float far_shadow_f = 1.0 - smoothstep(0.0005, 0.0045, z_c);
-    // Match Pass 0's direct-HDR glossy floor (0.004) and dark night road floor (0.005) so dark
-    // car windows, mirrors, paint reflections, and dim unlit headlight roads get full SVGF Pass 1!
-    float luma_floor = glossy_refl
+    // Match Pass 0's direct-HDR glossy floor (0.004) and tight dim night road floor (0.0018) so
+    // dark car windows, mirrors, dappled tree shadows, and dim night headlight roads get accurate gating!
+    float luma_floor = (glossy_refl || smooth_spec)
         ? 0.004
-        : (shadowed_ground ? 0.005 : lerp(0.035, 0.048, close_f));
+        : (dark_headlight_road ? 0.0018 : (shadowed_ground ? 0.005 : lerp(0.035, 0.048, close_f)));
     float rel_noise = sqrt(max(filt_var, 0.0)) * rcp(max(l_c, luma_floor));
     float gate_lo = shadowed_ground
-        ? (dark_headlight_road ? 0.022 : 0.030)
-        : (glossy_refl
-            ? lerp(0.024, 0.020, far_shadow_f)
-            : (dark_closeup_skin
-                ? 0.140
-                : (curved_dark ? lerp(0.14, 0.22, close_f) : lerp(lerp(0.085, 0.040, far_shadow_f), 0.15, close_f))));
+        ? (dark_headlight_road ? 0.016 : 0.022)
+        : (smooth_spec
+            ? 0.095
+            : (glossy_refl
+                ? lerp(0.042, 0.034, far_shadow_f)
+                : (dark_closeup_skin
+                    ? 0.140
+                    : (curved_dark ? lerp(0.14, 0.22, close_f) : lerp(lerp(0.085, 0.040, far_shadow_f), 0.15, close_f)))));
     float gate_hi = shadowed_ground
-        ? (dark_headlight_road ? 0.085 : 0.105)
-        : (glossy_refl
-            ? lerp(0.088, 0.072, far_shadow_f)
-            : (dark_closeup_skin
-                ? 0.320
-                : (curved_dark ? lerp(0.32, 0.44, close_f) : lerp(lerp(0.24, 0.135, far_shadow_f), 0.36, close_f))));
-    float noise_gate = smoothstep(gate_lo, gate_hi, rel_noise);
+        ? (dark_headlight_road ? 0.062 : 0.078)
+        : (smooth_spec
+            ? 0.240
+            : (glossy_refl
+                ? lerp(0.125, 0.105, far_shadow_f)
+                : (dark_closeup_skin
+                    ? 0.320
+                    : (curved_dark ? lerp(0.32, 0.44, close_f) : lerp(lerp(0.24, 0.135, far_shadow_f), 0.36, close_f)))));
+    float noise_gate = pure_mirror ? 0.0 : smoothstep(gate_lo, gate_hi, rel_noise);
 
     float3 out_irr = irr_c;
     if (noise_gate > 0.001) {
@@ -1865,55 +1890,66 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
             float edge_coh = grad_step * rcp(max(span_l, 0.06));
             float edge_contrast = span_l * rcp(max(guide_l, 0.06));
             shadow_edge = smoothstep(0.68, 1.38, edge_coh) * smoothstep(0.26, 0.68, edge_contrast);
+            // Damp `shadow_edge` inside 1-spp speckled dappled tree shadows (`probe_01`) and
+            // snowy night headlight cones (`probe_03/04`) so noisy interiors keep full 5x5 + Ring 3
+            // denoising while clean low-noise shadow boundaries stay razor-sharp!
+            shadow_edge *= 1.0 - 0.68 * smoothstep(0.052, 0.125, rel_noise);
             eff_l = lerp(guide_l, l_c, shadow_edge);
         }
 
-        float norm_pow = glossy_refl
-            ? lerp(84.0, 96.0, close_f)
-            : (dark_closeup_skin
-                ? 84.0
-                : (curved_dark
-                    ? lerp(56.0, 80.0, close_f)
-                    : lerp(lerp(dark_rough ? 34.0 : 40.0, 16.0, dist_f), 64.0, close_f)));
+        float norm_pow = smooth_spec
+            ? 112.0
+            : (glossy_refl
+                ? lerp(88.0, 104.0, close_f)
+                : (dark_closeup_skin
+                    ? 84.0
+                    : (curved_dark
+                        ? lerp(56.0, 80.0, close_f)
+                        : lerp(lerp(dark_rough ? 34.0 : 40.0, 16.0, dist_f), 64.0, close_f))));
         float shadow_boost = lerp(dark_rough ? 1.15 : 1.38, 1.0, smoothstep(0.08, 0.45, l_c));
         if (shadowed_ground) {
-            shadow_boost = lerp(dark_headlight_road ? 2.85 : 2.65, 0.55, shadow_edge);
+            shadow_boost = lerp(dark_headlight_road ? 3.15 : 2.75, 0.55, shadow_edge);
         } else if (flat_ground) {
             shadow_boost = max(shadow_boost, 1.55);
+        } else if (smooth_spec) {
+            shadow_boost = 1.0;
         } else if (glossy_refl) {
-            shadow_boost = max(shadow_boost, lerp(1.55, 1.22, smoothstep(0.008, 0.08, l_c)));
+            shadow_boost = max(shadow_boost, lerp(1.22, 1.08, smoothstep(0.008, 0.08, l_c)));
         }
-        float rough_scale = glossy_refl
-            ? lerp(0.75, 1.15, smoothstep(0.045, 0.20, rel_noise))
-            : (closeup_glossy
-                ? 0.65
-                : lerp(lerp(0.30, 0.70, dist_f), 1.0, smoothstep(0.08, 0.28, rough_c)));
-        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + ((glossy_refl || closeup_glossy) ? 0.0035 : 0.014) * rough_scale;
+        float rough_scale = smooth_spec
+            ? 0.48
+            : (glossy_refl
+                ? lerp(0.62, 0.92, smoothstep(0.055, 0.22, rel_noise))
+                : (closeup_glossy
+                    ? 0.65
+                    : lerp(lerp(0.30, 0.70, dist_f), 1.0, smoothstep(0.08, 0.28, rough_c))));
+        float phi_l = g_sigma_l * rough_scale * shadow_boost * sqrt(max(filt_var, 1e-4)) + ((glossy_refl || smooth_spec || closeup_glossy) ? 0.0030 : 0.014) * rough_scale;
         if (shadowed_ground) {
             // Smooth interior shadow floor melts 1-spp clumps; crisp boundary cap stops cross-edge halo!
             phi_l += (0.14 * eff_l + 0.020) * (1.0 - shadow_edge);
             float edge_cap = max(l_c * 0.26, 0.035);
             phi_l = lerp(phi_l, min(phi_l, edge_cap), shadow_edge);
         } else {
-            // Cap phi_l relative to center luminance so bright point lights, neon signs, and
-            // billboard lamps inside the 3x3 variance window never explode phi_l and bleed
-            // bright white/gray halos onto adjacent dark signs, walls, or silhouettes (probe_01/03).
-            float max_phi_l = max(eff_l * (glossy_refl ? 2.20 : 1.65), glossy_refl ? 0.045 : 0.055) * shadow_boost;
+            // Cap phi_l tightly on specular reflections so crisp reflected buildings, cars,
+            // and streetlights on car bodies, windows, and wet floors stay vivid and sharp!
+            float max_phi_l = smooth_spec
+                ? max(eff_l * 0.45, 0.016)
+                : (max(eff_l * (glossy_refl ? 1.15 : 1.65), glossy_refl ? 0.030 : 0.055) * shadow_boost);
             phi_l = min(phi_l, max_phi_l);
         }
-        float phi_z = (glossy_refl || closeup_glossy)
-            ? (max(z_c, 1e-5) * 0.025 + 1e-5)
+        float phi_z = (glossy_refl || smooth_spec || closeup_glossy)
+            ? (max(z_c, 1e-5) * 0.024 + 1e-5)
             : ((curved_dark || dark_closeup_skin)
                 ? (max(z_c, 1e-5) * 0.026 + 1e-5)
                 : (max(z_c, 1e-5) * lerp(0.036, 0.075, dist_f) + 1e-5));
-        // Razor-tight albedo (`0.028..0.032`) and roughness (`0.055..0.060`) edge-stops keep
-        // character eyes, lips, hair sheen, beard stubble, skin pores, and car badges crisp!
+        // Razor-tight albedo (`0.028..0.032`) and roughness (`0.045..0.060`) edge-stops keep
+        // character eyes, lips, hair sheen, beard stubble, skin pores, and car reflections crisp!
         float phi_a = shadowed_ground
-            ? 0.28
-            : (closeup_glossy
+            ? (dark_headlight_road ? 0.18 : 0.26)
+            : ((closeup_glossy || smooth_spec)
                 ? 0.028
                 : (glossy_refl
-                    ? lerp(0.048, 0.032, smoothstep(0.01, 0.08, l_c))
+                    ? lerp(0.042, 0.030, smoothstep(0.01, 0.08, l_c))
                     : (dark_closeup_skin
                         ? 0.032
                         : (curved_dark ? 0.045 : lerp(0.11, 0.18, dist_f)))));
@@ -1921,9 +1957,9 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
         float inv_phi_z = -1.44269504 * rcp(phi_z);
         float inv_phi_l = -1.44269504 * rcp(max(phi_l, 1e-4));
         float inv_phi_a = -1.44269504 * rcp(phi_a);
-        float inv_phi_r = closeup_glossy
-            ? (-1.44269504 * rcp(0.055))
-            : (glossy_refl ? (-1.44269504 * rcp(lerp(0.085, 0.060, smoothstep(0.01, 0.08, l_c)))) : 0.0);
+        float inv_phi_r = (closeup_glossy || smooth_spec)
+            ? (-1.44269504 * rcp(0.045))
+            : (glossy_refl ? (-1.44269504 * rcp(lerp(0.075, 0.055, smoothstep(0.01, 0.08, l_c)))) : 0.0);
         float norm_k = 1.44269504 * norm_pow;
 
         float3 sum_irr = irr_c;
@@ -2036,8 +2072,8 @@ void run_pass1_fused(uint3 tid, uint3 lane, uint3 group) {
             }
 
             // Ring 2: 4-tap cardinal (+/-2 px) outer ring for mid-range & distant non-ground
-            // shadows (buildings, trees, islands, walls) all the way to the horizon (`z_c >= 0.00008`).
-            if (!curved_dark && z_c >= 0.00008 && z_c <= 0.055 && noise_gate > 0.22) {
+            // shadows (buildings, trees, islands, walls) — never run on smooth_spec reflections!
+            if (!curved_dark && !smooth_spec && z_c >= 0.00008 && z_c <= 0.055 && noise_gate > 0.22) {
                 static const int2 RING2_CARD[4] = { int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2) };
                 float inv_phi_z2 = inv_phi_z * 0.55;
                 [unroll] for (int r = 0; r < 4; ++r) {

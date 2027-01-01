@@ -2141,9 +2141,27 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| r.counts_gpu)
 }
 
+#[inline]
+fn hash_str_fnv(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    thread_local! {
+        static LOCAL_SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
+            std::cell::RefCell::new(crate::host::FastSet::default());
+    }
+    let key = hash_str_fnv(hash);
+    if LOCAL_SEEN.with(|s| !s.borrow_mut().insert(key)) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2158,7 +2176,12 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    thread_local! {
+        static LOCAL_SEEN: std::cell::RefCell<crate::host::FastSet<u64>> =
+            std::cell::RefCell::new(crate::host::FastSet::default());
+    }
+    let key = hash_str_fnv(hash);
+    if LOCAL_SEEN.with(|s| s.borrow_mut().insert(key)) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {

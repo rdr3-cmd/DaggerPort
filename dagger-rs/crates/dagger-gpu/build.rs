@@ -6,9 +6,16 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    // Embed the release shader when the SDK compiler is explicitly supplied.
-    // Other builds keep the runtime compiler used by the other post effects.
+    // Embed pre-compiled release post-FX shaders via Windows SDK `fxc.exe` so
+    // the game never spends 40-65 seconds compiling HLSL with D3DCompile on startup.
+    // Honors explicit `DAGGER_FXC` path (`DAGGER_FXC=0` disables baking), otherwise
+    // auto-discovers the newest installed Windows 10/11 SDK `x64\fxc.exe`.
     println!("cargo:rerun-if-env-changed=DAGGER_FXC");
+    let fxc_path: Option<std::path::PathBuf> = match std::env::var_os("DAGGER_FXC") {
+        Some(v) if v == "0" || v == "off" || v == "OFF" => None,
+        Some(v) if !v.is_empty() => Some(std::path::PathBuf::from(v)),
+        _ => find_windows_sdk_fxc(),
+    };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     for (name, source, entry) in [
         ("shadow_resolve", "shadow_resolve", "main"),
@@ -21,7 +28,7 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed=src/{source}.hlsl");
         let shader = out.join(format!("{name}.cso"));
-        if let Some(fxc) = std::env::var_os("DAGGER_FXC") {
+        if let Some(fxc) = &fxc_path {
             let mut compiler = std::process::Command::new(fxc);
             if name == "hdr_contact" {
                 compiler.args(["/D", "CONTACT_LIGHT=1"]);
@@ -31,7 +38,7 @@ fn main() {
                 .arg(&shader)
                 .arg(format!("src/{source}.hlsl"))
                 .status()
-                .expect("launch DAGGER_FXC");
+                .expect("launch fxc.exe");
             assert!(status.success(), "{name} shader compilation failed");
         } else {
             std::fs::write(&shader, []).expect("create shader fallback marker");
@@ -56,4 +63,15 @@ fn main() {
         build.flag("/EHsc");
     }
     build.compile("dagger_d3d12ma");
+}
+
+fn find_windows_sdk_fxc() -> Option<std::path::PathBuf> {
+    let kits_bin = std::path::Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let entries = std::fs::read_dir(kits_bin).ok()?;
+    let mut candidates: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path().join("x64").join("fxc.exe")))
+        .filter(|p| p.is_file())
+        .collect();
+    candidates.sort();
+    candidates.pop()
 }

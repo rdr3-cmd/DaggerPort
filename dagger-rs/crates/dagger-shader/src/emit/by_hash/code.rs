@@ -1762,5 +1762,255 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // CS_Visibility (369cbe906ea72764), particle emitter visibility counts:
+    // bound the two nested loops (emitter groups <= 64, view index low 5 bits) so
+    // uninitialized/corrupted counts cannot hang the GPU, and clamp negative alive
+    // counts to >= 0 so underflow cannot emit 2^26 indirect groups on the next frame.
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x98, to: 0xa4, every_host: true, words: &[0x8102_BF25, 0x905E_8602, 0x83DE_C05E] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x114, to: 0x118, every_host: true, words: &[0x83A4_A024] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x3a0, to: 0x3a4, every_host: true, words: &[0x2406_0680] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x418, to: 0x41c, every_host: true, words: &[0x241A_1A80] },
+    Code { len: 1792, fnv: 0xab7f_5616_e2ee_8cca, from: 0x55c, to: 0x560, every_host: true, words: &[0x2408_0880] },
+    // CS_Slod_BatchCull and its five siblings (distant trees and plants): on a wave32
+    // host a 64-lane group runs as two waves, so lane 0 can decrement the active-group
+    // counter and pack indirect draw arguments before the second wave finishes its
+    // `buffer_atomic_add` calls, dropping up to 16 plants per batch for a frame.
+    // Insert `s_barrier` before lane 0's branch and before the packed result read.
+    // CS_Slod_BatchCull (1c4b3c0547e3e6fa).
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4ee8,
+        to: 0x4f1c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5108, // s_add_i32 s8, s8, s81
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x4f30,
+        to: 0x4f34,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ImposterOnly (651c3e09492461e5).
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x26c8,
+        to: 0x26fc,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_2723, // s_add_i32 s8, s35, s39
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_4A08, // s_add_i32 s8, s8, s74
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x2710,
+        to: 0x2714,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCullReflect (038bdace6570bb21).
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchNoCull (508bd37c5156bbe2).
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1e74,
+        to: 0x1e9c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1]
+            0xBF88_0009, // s_cbranch_execz to +0x30
+            0x8102_563B, // s_add_i32 s2, s59, s86
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9302_9402, // s_mul_i32 s2, s2, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8102_4002, // s_add_i32 s2, s2, s64
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[12:15], s2 glc
+            0x0203_0100,
+        ],
+    },
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x1eb0,
+        to: 0x1eb4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInst (a80875c42562d595).
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4808,
+        to: 0x483c,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4850,
+        to: 0x4854,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInstInv (67988243e32ad516).
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4800,
+        to: 0x4834,
+        every_host: false,
+        words: &[
+            0xBF8A_0000, // s_barrier
+            0xBE86_2400, // s_and_saveexec_b64 s[6:7], s[0:1]
+            0xBF88_000C, // s_cbranch_execz to +0x3c
+            0xF408_0002, // s_load_dwordx4 s[0:3], s[4:5], 0x001720
+            0xFA00_1720,
+            0x8108_1F1B, // s_add_i32 s8, s27, s31
+            0x7E02_02C1, // v_mov_b32 v1, -1
+            0x9308_9408, // s_mul_i32 s8, s8, 20
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x8108_5308, // s_add_i32 s8, s8, s83
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xE0C8_4000, // buffer_atomic_add v1, v0, s[0:3], s8 glc
+            0x0800_0100,
+        ],
+    },
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4848,
+        to: 0x484c,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_GenerateMaterialMasks (f0c91b4d2578f5bf): take the full frame number (`s48`)
+    // instead of `frame & 7` when seeding interleaved gradient noise for reflection
+    // roughness fade, so 8/16/32-frame jitter cycles do not lock onto static grain.
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x32ac, to: 0x32b0, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3368, to: 0x336c, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3428, to: 0x342c, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3690, to: 0x3694, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x374c, to: 0x3750, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x37fc, to: 0x3800, every_host: true, words: &[0xBE97_0330] }, // s_mov_b32 s23, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x39c8, to: 0x39cc, every_host: true, words: &[0xBE94_0330] }, // s_mov_b32 s20, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3a84, to: 0x3a88, every_host: true, words: &[0xBE94_0330] }, // s_mov_b32 s20, s48
+    Code { len: 16512, fnv: 0xdba2_8495_e5b3_36c0, from: 0x3b34, to: 0x3b38, every_host: true, words: &[0xBE84_0330] }, // s_mov_b32 s4, s48
+    // CS_DepthProcessing (6298cb5bfeb38e94): mask the upper 4-bit sun-tile nibble before
+    // packing the tile byte (sibling of CS_DepthProcessingHBO in `SUN_TILE_PACK`), preventing
+    // dark 16x16 squares in sunlight when a fifth bit overflows the byte clamp.
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xc6c,
+        to: 0xc70,
+        every_host: true,
+        words: &[0x870B_8F10], // c6c s_and_b32 s11, s16, 15 (s_lshl_b32 s11, s16, 4)
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0xca4,
+        to: 0xca8,
+        every_host: true,
+        words: &[0x98AC_0A0B], // ca4 s_lshl4_add_u32 s44, s11, s10 (s_or_b32 s44, s10, s11)
+    },
+    // Sun soft shadows (9991e29feaa26e3e): keep per-cascade early cull instead of disabling
+    // early cull across the entire screen whenever one cascade's filter radius passes its cap.
+    // cull(c) = s12 || (clamped[3] < 8 && scale[c] * clamped[3] <= 1.4 * scale[3] * clamped[c]).
+    Code {
+        len: 11072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x1864,
+        to: 0x1874,
+        every_host: true,
+        words: &[0xBF8C_C07F, 0xBF06_800C, 0xBF82_0492, 0x7C0A_5A80],
+    },
+    Code {
+        len: 11072,
+        fnv: 0xc76d_ec7e_ee91_9276,
+        from: 0x2ab8,
+        to: 0x2b3c,
+        every_host: true,
+        words: &[
+            0xF408_1825, 0xFA00_0180, 0x858C_807E, 0xBF8C_C07F, 0xF420_1930, 0xFA00_0090, 0xF420_1970, 0xFA00_00B0,
+            0xF420_19B0, 0xFA00_006C, 0xBF8C_C07F, 0x7E3A_0264, 0x7E4C_0240, 0x7D8A_4A81, 0x023A_3A10, 0x024C_4C41,
+            0x7D8A_4A82, 0x023A_3A65, 0x024C_4C42, 0x7D8A_4A83, 0x023A_3A18, 0x024C_4C66, 0x103A_3A66, 0x104C_4C18,
+            0x104C_4CFF, 0x3FB3_3333, 0x7C18_4D1D, 0xBF09_FF66, 0x4100_0000, 0x85E4_807E, 0x88EA_646A, 0x878C_6A0C,
+            0xBF82_FB4D,
+        ],
+    },
 ]
 }

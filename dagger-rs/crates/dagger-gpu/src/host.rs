@@ -751,13 +751,36 @@ fn start_postfx_warmup_with(device: ID3D12Device) {
         let _ = std::thread::Builder::new()
             .name("dagger-postfx-warmup".into())
             .spawn(move || {
+                let lower_prio = || {
+                    // SAFETY: plain priority call on current helper thread so warmup never
+                    // competes with Main Menu / Settings UI rendering.
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                };
+                lower_prio();
                 let t0 = std::time::Instant::now();
                 std::thread::scope(|s| {
                     let dev = &device;
-                    s.spawn(move || crate::svgf::warmup(dev));
-                    s.spawn(move || crate::interpolation_guard::warmup(dev));
-                    s.spawn(move || crate::wheel_stabilizer::warmup(dev));
-                    s.spawn(move || crate::shadowfix::warmup(dev));
+                    s.spawn(move || {
+                        lower_prio();
+                        crate::svgf::warmup(dev);
+                    });
+                    s.spawn(move || {
+                        lower_prio();
+                        crate::interpolation_guard::warmup(dev);
+                    });
+                    s.spawn(move || {
+                        lower_prio();
+                        crate::wheel_stabilizer::warmup(dev);
+                    });
+                    s.spawn(move || {
+                        lower_prio();
+                        crate::shadowfix::warmup(dev);
+                    });
                 });
                 tracing::info!(
                     ms = t0.elapsed().as_millis() as u64,
@@ -15508,6 +15531,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.reserve_video_memory();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -15826,6 +15850,25 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
+    /// Asks Windows once to keep a local VRAM floor resident for this process
+    /// (`DAGGER_CARD_RESERVE`, automatic on 3–12 GB GPUs) so background apps
+    /// and DWM do not evict core game allocations over PCIe.
+    pub(crate) fn reserve_video_memory(&self) {
+        use crate::cardmem::reserve;
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let Some(adapter) = self.adapter.as_ref() else { return };
+            let Some([own, _]) = self.video_memory_groups() else { return };
+            let offered = own[2];
+            let ask = reserve::parse(std::env::var_os("DAGGER_CARD_RESERVE").as_deref());
+            let bytes = reserve::amount(ask, self.adapter_memory(), offered, crate::cardmem::asked_budget());
+            reserve::ask_for(bytes, |b| {
+                // SAFETY: plain DXGI call on the live adapter; keeps no pointer.
+                unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, b) }
+            });
+        });
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

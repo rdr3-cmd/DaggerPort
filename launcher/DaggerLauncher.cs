@@ -310,7 +310,7 @@ namespace Dagger.Launcher
             brandRow.Children.Add(new DaggerMark { Width = 28, Height = 44, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center });
             var brandText = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             brandText.Children.Add(new TextBlock { Text = "GTA Vi", FontSize = 26, FontWeight = FontWeights.Black, Foreground = B("Text"), FontFamily = new FontFamily("Segoe UI Black"), Margin = new Thickness(0, -2, 0, 0) });
-            brandText.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  v2.3", FontSize = 10, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(1, 1, 0, 0) });
+            brandText.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  v2.4", FontSize = 10, FontWeight = FontWeights.Bold, Foreground = B("Accent"), Margin = new Thickness(1, 1, 0, 0) });
             brandRow.Children.Add(brandText);
             brand.Children.Add(brandRow);
             sp.Children.Add(brand);
@@ -695,7 +695,7 @@ namespace Dagger.Launcher
             edge.GradientStops.Add(new GradientStop((Color)ColorConverter.ConvertFromString("#8B2BE2"), 1));
             hg.Children.Add(new Border { Height = 3, VerticalAlignment = VerticalAlignment.Bottom, Background = edge });
             var hs = new StackPanel { VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(34, 0, 34, 26) };
-            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.3", Foreground = B("Accent"), FontSize = 11.5, FontWeight = FontWeights.Bold });
+            hs.Children.Add(new TextBlock { Text = "DAGGERPORT  ·  VERSION 2.4", Foreground = B("Accent"), FontSize = 11.5, FontWeight = FontWeights.Bold });
             var title = new TextBlock { Text = "GTA Vi", Foreground = Brushes.White, FontSize = 58, FontWeight = FontWeights.Black, Margin = new Thickness(0, 2, 0, 8) };
             title.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = (Color)ColorConverter.ConvertFromString("#FF3FA4"), BlurRadius = 28, ShadowDepth = 0, Opacity = 0.85 };
             hs.Children.Add(title);
@@ -807,11 +807,13 @@ namespace Dagger.Launcher
                 }
             }
 
+            bool vramAuto = !string.Equals(launcher.Get("vram_budget_mode", "auto"), "manual", StringComparison.OrdinalIgnoreCase);
             string budget = launcher.Get("card_budget_mb", BudgetDefault().ToString(CultureInfo.InvariantCulture));
+            string budgetLabel = vramAuto ? "Auto VRAM" : (budget + " MB");
             string den = launcher.Get("svgf_engine", "default");
             string denLabel = den == "rr" ? "DLSS RR" : (den == "0" ? "Basic" : (den == "strong" ? "SVGF Ultra" : "SVGF v3.4"));
             string gam = settings.Get("gamma", "default");
-            playMemVal.Text = budget + " MB · " + denLabel + " · G" + (gam == "default" ? "15" : gam);
+            playMemVal.Text = budgetLabel + " · " + denLabel + " · G" + (gam == "default" ? "15" : gam);
         }
 
         Border Chip(string text)
@@ -1264,6 +1266,10 @@ namespace Dagger.Launcher
                 // Display: Window mode, Reflex, RTX Dynamic Vibrance
                 SetRowState("s:display_mode", !lsOn, "Locked: Borderless Fullscreen is required for Lossless Scaling capture");
                 SetRowState("s:reflex", hwInfo.IsNvidiaRtx, "Disabled: Requires an NVIDIA RTX GPU");
+
+                // Advanced: Smart Auto VRAM Tuner locks out the manual fixed budget slider
+                bool vramAutoMode = !string.Equals(launcher.Get("vram_budget_mode", "auto"), "manual", StringComparison.OrdinalIgnoreCase);
+                SetRowState("l:card_budget_mb", !vramAutoMode, "Auto-managed by Smart VRAM Tuner (switch to Manual above to set a fixed MB cap)");
 
                 if (!isDlss)
                     SetRowState("l:night_lift", false, "Disabled: Runs inside the DLSS linear-HDR pass (use Brightness gamma above for FSR/XeSS)");
@@ -1849,6 +1855,7 @@ namespace Dagger.Launcher
                 ApplyPresetCore(rec.Tier + 1, false);
                 launcher.Set("console_profile", rec.ConsoleProfile);
                 launcher.Set("resolution", rec.Resolution);
+                launcher.Set("vram_budget_mode", "auto");
                 launcher.Set("card_budget_mb", rec.CardBudgetMb.ToString(CultureInfo.InvariantCulture));
                 launcher.Set("compact_vram", rec.CompactVram);
                 launcher.Set("dlss_preset", rec.DlssPreset);
@@ -2202,7 +2209,9 @@ namespace Dagger.Launcher
             StackPanel body;
             var page = Page("Advanced", "Memory budget, shader cache and folders.", out body);
             var m = Section(body, "Video memory");
-            SliderRow(m, launcher, "card_budget_mb", "VRAM budget (MB)", "The runtime targets the lower of this value and the Windows DXGI budget, with a safety margin. Actual usage can exceed the target.", 3500, BudgetMax(), 100, BudgetDefault(), "0");
+            Choice(m, launcher, "vram_budget_mode", "VRAM budget mode", "Auto Smart Tuner dynamically expands VRAM up to ~96% of Windows DXGI budget for higher FPS and fewer stutters, and tightens automatically ahead of dense city spikes or background app VRAM drops.",
+                "auto|Auto Smart Tuner (Recommended)", "manual|Manual Fixed Limit (MB)");
+            SliderRow(m, launcher, "card_budget_mb", "Manual VRAM budget (MB)", "Used only in Manual mode. The runtime targets the lower of this value and the Windows DXGI budget, with a safety margin.", 3500, BudgetMax(), 100, BudgetDefault(), "0");
             Choice(m, launcher, "compact_vram", "VRAM allocation", "Compact uses smaller geometry blocks and releases idle allocations sooner under pressure. Automatic enables it for budgets below 10 GiB. Applies on restart.",
                 "default|Automatic", "1|Compact", "0|Standard");
             Choice(m, launcher, "direct_heap", "Direct VRAM heap (ReBAR)", "Writes the graphics heap directly into CPU-mapped VRAM on Resizable BAR GPUs for higher FPS and fewer copy-queue stalls. Automatically falls back to the copy queue when unsupported.",
@@ -2798,6 +2807,7 @@ namespace Dagger.Launcher
             EnsureNvidiaProfile(false);
             CloseGameLog();
             string title = launcher.Get("title_exe", @"C:\Program Files (x86)\DaggerGame\game_scarlett_master.exe");
+            bool vramAuto = !string.Equals(launcher.Get("vram_budget_mode", "auto"), "manual", StringComparison.OrdinalIgnoreCase);
             string budget = launcher.Get("card_budget_mb", BudgetDefault().ToString(CultureInfo.InvariantCulture));
             string fgModePre = settings.Get("frame_generation", "off").ToLowerInvariant();
             string fgGenPre = settings.Get("frame_generator", "default").ToLowerInvariant();
@@ -2806,12 +2816,19 @@ namespace Dagger.Launcher
             string upModePre = settings.Get("upscaler_mode", "default").ToLowerInvariant();
             bool highResPre = upModePre == "quality" || upModePre == "ultra quality" || upModePre == "native";
             bool ultraResPre = upModePre == "ultra quality" || upModePre == "native";
-            // Lossless Scaling (~700 MB), DLSS MFG 2x/3x/4x (~850 MB for presentation buffers + NGX
-            // optical-flow/neural workspace), and high internal render scales (Quality/Ultra Quality/Native)
-            // allocate extra DXGI VRAM outside dagger.exe's tracked pool.
-            // On <= 9.5 GB cards, proactively reserve that headroom from --card-budget so dagger.exe sizes
-            // its streaming pool cleanly from frame 0 and never hits the WDDM PCIe spillover cliff.
-            if ((lsOn || mfgWantedPre || ultraResPre) && hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
+            long autoReserveMb = 0;
+            if (vramAuto)
+            {
+                // In Auto Smart Tuner mode, let cardmem's live closed-loop controller manage VRAM
+                // dynamically against live Windows DXGI instead of clamping to a harsh fixed MB cap.
+                if (hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
+                {
+                    if (mfgWantedPre) autoReserveMb = ultraResPre ? 448 : 320;
+                    else if (lsOn) autoReserveMb = highResPre ? 320 : 256;
+                    else if (ultraResPre) autoReserveMb = 192;
+                }
+            }
+            else if ((lsOn || mfgWantedPre || ultraResPre) && hwInfo != null && hwInfo.VramMb > 0 && hwInfo.VramMb <= 9500)
             {
                 long bVal;
                 if (long.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture, out bVal))
@@ -2828,7 +2845,13 @@ namespace Dagger.Launcher
             }
             string consoleProfile = launcher.Get("console_profile", "series-x");
             if (consoleProfile != "series-x" && consoleProfile != "series-s") consoleProfile = "series-x";
-            var psi = BaseInfo("run \"" + title + "\" --execute --console " + consoleProfile + " --card-budget " + budget);
+            string budgetArg = vramAuto ? "" : (" --card-budget " + budget);
+            var psi = BaseInfo("run \"" + title + "\" --execute --console " + consoleProfile + budgetArg);
+            psi.EnvironmentVariables["DAGGER_VRAM_AUTO"] = vramAuto ? "1" : "0";
+            if (vramAuto && autoReserveMb > 0)
+                psi.EnvironmentVariables["DAGGER_VRAM_RESERVE_MB"] = autoReserveMb.ToString(CultureInfo.InvariantCulture);
+            else
+                psi.EnvironmentVariables.Remove("DAGGER_VRAM_RESERVE_MB");
             string resolution = launcher.Get("resolution", "native");
             if (resolution == "native") { psi.EnvironmentVariables["DAGGER_ULTRAWIDE"] = "1"; psi.EnvironmentVariables.Remove("DAGGER_RESOLUTION"); }
             else { psi.EnvironmentVariables.Remove("DAGGER_ULTRAWIDE"); psi.EnvironmentVariables["DAGGER_RESOLUTION"] = resolution; }
@@ -2864,9 +2887,9 @@ namespace Dagger.Launcher
             }
             else
             {
-                // Auto matches hardware generation: Preset K (Transformer) on RTX 40/50,
-                // fast Preset E (CNN) on RTX 20/30 for lower Tensor-core cost and higher FPS.
-                psi.EnvironmentVariables["DAGGER_DLSS_PRESET"] = (hwInfo != null && hwInfo.IsRtx4050) ? "K" : "E";
+                // Leave unset so dagger-gpu selects Transformer Preset K by default for sharp
+                // reflections & crisp fine detail (user can still pick CNN Preset E explicitly).
+                psi.EnvironmentVariables.Remove("DAGGER_DLSS_PRESET");
             }
             string rtxVib = launcher.Get("rtx_dynamic_vibrance", "default");
             // When Lossless Scaling external overlay is active, bypass driver-level per-frame

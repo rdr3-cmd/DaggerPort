@@ -37,6 +37,7 @@
 //! carry ([`crate::reflex`]), so the constants and the present match.
 
 use std::ffi::{CStr, c_char, c_void};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
@@ -380,13 +381,65 @@ pub(crate) fn init(device: &ID3D12Device) {
     }
 }
 
-/// Loads the DLL requested by the user for the life of the process. Title
-/// startup calls this before creating the host device; `init` also calls it
-/// before `slInit` for callers that create the host directly.
+/// Resolves the MFG Unlocker DLL path from `DAGGER_MFG_UNLOCKER`:
+/// - `0`/`off`/`false`/`no` explicitly disables loading.
+/// - Unset, empty, `auto`, `1`, `on`, or `true` auto-discovers `mfg\MFGUnlocker.dll`
+///   (or `MFGUnlocker.dll` / `mfg\winmm.dll`) beside the executable or its parent
+///   workspace directory so RTX 20/30/40/50 cards work with MFG out of the box.
+/// - Any other value is treated as an explicit DLL path.
+fn resolve_mfg_unlocker_path(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let auto = match raw {
+        None => true,
+        Some(v) => {
+            let s = v.to_string_lossy();
+            let t = s.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("auto")
+                || t.eq_ignore_ascii_case("1")
+                || t.eq_ignore_ascii_case("on")
+                || t.eq_ignore_ascii_case("true")
+                || t.eq_ignore_ascii_case("yes")
+            {
+                true
+            } else if t.eq_ignore_ascii_case("0")
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("false")
+                || t.eq_ignore_ascii_case("no")
+            {
+                return None;
+            } else {
+                return Some(PathBuf::from(v));
+            }
+        }
+    };
+    if !auto {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent();
+    for _ in 0..4 {
+        let Some(base) = dir else { break };
+        for rel in ["mfg\\MFGUnlocker.dll", "MFGUnlocker.dll", "mfg\\winmm.dll"] {
+            let cand = base.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        dir = base.parent();
+    }
+    None
+}
+
+/// Loads the MFG Unlocker DLL for the life of the process (auto-discovered by
+/// default beside `dagger.exe` unless `DAGGER_MFG_UNLOCKER=0`). Title startup
+/// calls this before creating the host device; `init` also calls it before
+/// `slInit` for callers that create the host directly.
 pub(crate) fn load_mfg_unlocker() {
     static LOAD: std::sync::Once = std::sync::Once::new();
     LOAD.call_once(|| {
-        let Some(path) = std::env::var_os("DAGGER_MFG_UNLOCKER").filter(|p| !p.is_empty()) else { return };
+        let Some(path) = resolve_mfg_unlocker_path(std::env::var_os("DAGGER_MFG_UNLOCKER").as_deref()) else {
+            return;
+        };
         if dlss_int8_wanted() && dlss_int8_fg() {
             tracing::info!(
                 "MFG Unlocker: not loaded; DLSS INT8 provides frame generation (the two crash together; DAGGER_DLSS_INT8_FG)"
@@ -401,14 +454,14 @@ pub(crate) fn load_mfg_unlocker() {
             }
         };
         let name = wide(path.as_os_str());
-        // SAFETY: a terminated absolute DLL path explicitly provided by the user.
+        // SAFETY: a terminated absolute DLL path explicitly provided or auto-discovered beside dagger.exe.
         let module = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(name.as_ptr()) };
         if module.is_null() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %path.display(), %error, "MFG Unlocker: could not load the DLL");
         } else {
             MFG_UNLOCKER_LOADED.store(true, Relaxed);
-            tracing::info!(path = %path.display(), "MFG Unlocker: DLL loaded");
+            tracing::info!(path = %path.display(), "MFG Unlocker: DLL loaded (RTX 20/30/40/50 DLSS-G enabled)");
         }
     });
 }
@@ -942,6 +995,13 @@ pub(crate) fn stepped_down_max() -> Option<u32> {
     (cap > 0).then_some(cap)
 }
 
+/// Clears a previous step-down ceiling when the user changes multiplier or
+/// toggles frame generation so a transient driver/MFG refusal never locks out
+/// higher multipliers for the remainder of the session.
+pub(crate) fn clear_stepped_down() {
+    STEPPED_DOWN_MAX.store(0, Relaxed);
+}
+
 /// DLSS-G on (`count` frames generated to each of the title's) or off,
 /// for the presents after this; given only where it changes. Its resources
 /// are kept while it is off, so it comes back without a stall.
@@ -1158,5 +1218,17 @@ mod tests {
     fn dlssg_rearm_fails_without_streamline() {
         assert!(super::api().is_none());
         assert_eq!(super::dlssg_rearm(2), None);
+    }
+
+    #[test]
+    fn mfg_unlocker_env_respects_disable_and_explicit_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(super::resolve_mfg_unlocker_path(Some(OsStr::new("0"))), None);
+        assert_eq!(super::resolve_mfg_unlocker_path(Some(OsStr::new("off"))), None);
+        assert_eq!(super::resolve_mfg_unlocker_path(Some(OsStr::new("FALSE"))), None);
+        assert_eq!(
+            super::resolve_mfg_unlocker_path(Some(OsStr::new(r"C:\custom\MFGUnlocker.dll"))),
+            Some(std::path::PathBuf::from(r"C:\custom\MFGUnlocker.dll"))
+        );
     }
 }

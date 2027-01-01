@@ -1002,7 +1002,8 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
-    let high_vram = CARD_BUDGET_MB.load(Ordering::Relaxed) >= 10_000;
+    let cap_mb = CARD_BUDGET_MB.load(Ordering::Relaxed);
+    let high_vram = if cap_mb > 0 { cap_mb >= 10_000 } else { !dagger_gpu::cardmem::tight_budget() };
     let series_x = dagger_gpu::console::current() == dagger_gpu::console::Console::SeriesX;
     if distant_detail_enabled() {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.

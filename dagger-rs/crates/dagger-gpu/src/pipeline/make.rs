@@ -2206,22 +2206,31 @@ pub(super) fn bulk_building() -> bool {
     HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
 }
 
-/// Keeps a pipeline worker (or a blob writer, `super::blobs`) at
-/// `THREAD_PRIORITY_NORMAL` during bulk startup /
-/// loading builds (`bulk == true`) and `THREAD_PRIORITY_BELOW_NORMAL` during
-/// gameplay (`bulk == false`), avoiding redundant syscalls in steady state.
+/// Keeps pipeline workers below the title's UI/Main/Render threads while the
+/// player is navigating Main Menu / Settings (`HOLD && !AT_PHASES`) so menu
+/// input and Settings stay silky smooth without 200-300 ms hitches, boosts to
+/// `THREAD_PRIORITY_NORMAL` only when the title is explicitly parked in
+/// `AT_PHASES` waiting for render-phase compilation, and disables EcoQoS
+/// throttling during the whole startup warmup (`bulk == true`).
 pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) {
-    if *current_bulk == Some(bulk) {
+    thread_local! {
+        static LAST_STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(u8::MAX) };
+    }
+    let at_phases = AT_PHASES.load(Ordering::Relaxed);
+    let want_normal = bulk && at_phases;
+    let state = (u8::from(bulk) << 1) | u8::from(want_normal);
+    if *current_bulk == Some(bulk) && LAST_STATE.get() == state {
         return;
     }
     *current_bulk = Some(bulk);
+    LAST_STATE.set(state);
     // SAFETY: a plain call on our own thread.
     unsafe {
         use windows::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
             THREAD_PRIORITY_NORMAL,
         };
-        let prio = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+        let prio = if want_normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
         let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
     crate::host::background_thread(!bulk);

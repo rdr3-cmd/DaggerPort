@@ -914,10 +914,13 @@ fn try_layout(
             Alignment: alignment,
             Flags: flags[n],
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        let Some(heap) = made.as_ref().ok().and(heap) else {
+        let made = crate::cardmem::commit::retry_d3d12_oom("alias pool heap", desc.SizeInBytes, || {
+            let mut h: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation outside pool locks.
+            unsafe { host.device.CreateHeap(&desc, &mut h) }?;
+            h.ok_or_else(windows::core::Error::empty)
+        });
+        let Some(heap) = made.as_ref().ok().cloned() else {
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,

@@ -103,41 +103,51 @@ float currLumaSmooth(int2 rp, float2 invRatio, int2 oMax) {
 
 // Sealed wheel-mask lookup (seals center hub & 1px outer tire sidewall cleanly,
 // strictly refusing to dilate across velocity discontinuities onto fast road pixels!).
+// Fast-paths 99.8% non-wheel pixels by checking `wheelMask` BEFORE touching depth/MV!
 float sampleWheelMask(int2 rp, float rz, float2 rv, int2 rMax) {
-    if (!hasWheelMaskFlag() || !(rz > 0.00065 && rz < 0.45)) return 0.0;
+    if (!hasWheelMaskFlag() || !(rz > 0.00065 && rz < 0.14)) return 0.0;
     float w = wheelMask.Load(int3(rp, 0));
     if (w >= 0.45) return w;
-    float inv_z = rcp(max(rz, 1e-5));
-    float sp2_r = sq(rv);
-    // 1px same-depth AND same-velocity dilation seals outer rubber rim edge without
-    // ever bleeding onto adjacent fast-moving asphalt where depth(tire) == depth(road)!
     static const int2 NB4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-    [unroll] for (int i = 0; i < 4; ++i) {
-        int2 q = clamp(rp + NB4[i], int2(0, 0), rMax);
-        float wq = wheelMask.Load(int3(q, 0));
-        if (wq > w && abs(depth.Load(int3(q, 0)) - rz) * inv_z < 0.032) {
-            float2 mvq = motion(q);
-            float sp2_q = all(isfinite(mvq)) ? sq(mvq) : 0.0;
-            if (all(isfinite(mvq)) && sq(rv - mvq) < 25.0 && sp2_r < sp2_q * 2.5 + 16.0) {
-                w = wq * 0.90;
+    float w0 = wheelMask.Load(int3(clamp(rp + NB4[0], int2(0, 0), rMax), 0));
+    float w1 = wheelMask.Load(int3(clamp(rp + NB4[1], int2(0, 0), rMax), 0));
+    float w2 = wheelMask.Load(int3(clamp(rp + NB4[2], int2(0, 0), rMax), 0));
+    float w3 = wheelMask.Load(int3(clamp(rp + NB4[3], int2(0, 0), rMax), 0));
+    float w_nb_max = max(max(w0, w1), max(w2, w3));
+    float inv_z = rcp(max(rz, 1e-5));
+    if (w_nb_max > w) {
+        float w_arr[4] = { w0, w1, w2, w3 };
+        float sp2_r = sq(rv);
+        [unroll] for (int i = 0; i < 4; ++i) {
+            float wq = w_arr[i];
+            if (wq > w) {
+                int2 q = clamp(rp + NB4[i], int2(0, 0), rMax);
+                if (abs(depth.Load(int3(q, 0)) - rz) * inv_z < 0.032) {
+                    float2 mvq = motion(q);
+                    float sp2_q = all(isfinite(mvq)) ? sq(mvq) : 0.0;
+                    if (all(isfinite(mvq)) && sq(rv - mvq) < 25.0 && sp2_r < sp2_q * 2.5 + 16.0) {
+                        w = wq * 0.90;
+                    }
+                }
             }
         }
     }
     if (w >= 0.25) return w;
-    // Center-hub enclosure: require BOTH horizontal AND vertical opposite-side wheel pixels
-    // within +/-6px at matching depth so compact hubs seal cleanly without flooding torsos/doors.
+    // Center-hub enclosure: test wheelMask first (4 cheap 1-byte loads) and only read
+    // depth when BOTH opposite horizontal AND vertical sides are spinning wheel pixels!
     int2 ql = clamp(rp + int2(-6, 0), int2(0, 0), rMax);
     int2 qr = clamp(rp + int2( 6, 0), int2(0, 0), rMax);
-    int2 qu = clamp(rp + int2(0, -6), int2(0, 0), rMax);
-    int2 qd = clamp(rp + int2(0,  6), int2(0, 0), rMax);
-    bool h_enc = wheelMask.Load(int3(ql, 0)) > 0.35 && wheelMask.Load(int3(qr, 0)) > 0.35
-        && abs(depth.Load(int3(ql, 0)) - rz) * inv_z < 0.085
-        && abs(depth.Load(int3(qr, 0)) - rz) * inv_z < 0.085;
-    bool v_enc = wheelMask.Load(int3(qu, 0)) > 0.35 && wheelMask.Load(int3(qd, 0)) > 0.35
-        && abs(depth.Load(int3(qu, 0)) - rz) * inv_z < 0.085
-        && abs(depth.Load(int3(qd, 0)) - rz) * inv_z < 0.085;
-    if (h_enc && v_enc) {
-        return 0.90;
+    if (wheelMask.Load(int3(ql, 0)) > 0.35 && wheelMask.Load(int3(qr, 0)) > 0.35) {
+        int2 qu = clamp(rp + int2(0, -6), int2(0, 0), rMax);
+        int2 qd = clamp(rp + int2(0,  6), int2(0, 0), rMax);
+        if (wheelMask.Load(int3(qu, 0)) > 0.35 && wheelMask.Load(int3(qd, 0)) > 0.35
+            && abs(depth.Load(int3(ql, 0)) - rz) * inv_z < 0.085
+            && abs(depth.Load(int3(qr, 0)) - rz) * inv_z < 0.085
+            && abs(depth.Load(int3(qu, 0)) - rz) * inv_z < 0.085
+            && abs(depth.Load(int3(qd, 0)) - rz) * inv_z < 0.085)
+        {
+            return 0.90;
+        }
     }
     return w;
 }
@@ -218,11 +228,28 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
     if (in_out && maxChannel(abs(generated.rgb - real_px)) > 0.006) {
         InterlockedOr(s_tile_diff, 1u);
     }
+    GroupMemoryBarrierWithGroupSync();
 
     int prevMaxX = clamp(int(floor((float(group.x * 16u) - 0.5) * ratio.x - jitter.x)), 0, rMax.x);
     int prevMaxY = clamp(int(floor((float(group.y * 16u) - 0.5) * ratio.y - jitter.y)), 0, rMax.y);
 
     uint total = span.x * span.y;
+    // Fast-path static / clean / sky / reset tiles (~40-60% of 3440x1440 frames):
+    // Keep `currLuma` 100% updated for next frame's shadow tracker, then bail out BEFORE
+    // running any depth, MV, wheelMask, occluder, or shadow probes (zero visual change!).
+    if (s_tile_diff == 0u) {
+        if (flat < total) {
+            uint lx = flat % span.x;
+            uint ly = flat / span.x;
+            int2 rp = pMin + int2((int)lx, (int)ly);
+            if (inside(rp) && ((group.x == 0u) || (rp.x > prevMaxX)) && ((group.y == 0u) || (rp.y > prevMaxY))) {
+                int2 out_rp = clamp(int2(round((float2(rp) + 0.5 + jitter) * invRatio - 0.5)), int2(0, 0), oMax);
+                currLuma[rp] = luma3(realFrame.Load(int3(out_rp, 0)).rgb);
+            }
+        }
+        return;
+    }
+
     if (flat < total) {
         uint lx = flat % span.x;
         uint ly = flat / span.x;
@@ -337,12 +364,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
                         }
                         if (info == 0.0) {
                             // Highway-capable trajectory probe (`t <= 0.62`, up to 74 render px = 148 output px
-                            // behind the bumper) so even fast highway shadows & ghost bumpers (`snap_14/15`) are caught!
+                            // behind the bumper) with smooth distance feathering so high-speed Path A
+                            // fades invisibly into surrounding asphalt (zero rectangular box border!).
                             float max_d = min(sqrt(sp2) * 0.62, 74.0);
                             [unroll] for (int k = 1; k <= 10; ++k) {
-                                float d_step = max_d * (float(k) * 0.10);
+                                float t_k = float(k) * 0.10;
+                                float d_step = max_d * t_k;
                                 if (occluder(int2(floor(rCenter + rDir * d_step)), rz, rv, sp2)) {
-                                    info = -1.0;
+                                    float dist_w = lerp(1.0, 0.38, smoothstep(0.55, 1.0, t_k));
+                                    info = -dist_w;
                                     InterlockedOr(s_tile_work, 1u);
                                     InterlockedOr(s_need_genY, 1u);
                                     break;
@@ -781,11 +811,13 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
             int2 rp_pr = clamp(int2(floor((uv_prev + 0.5) * ratio - jitter)), int2(0, 0), rMax);
             float z_pr = depth.Load(int3(rp_pr, 0));
             float2 v_pr = motion(rp_pr);
-            // Reject `uv_prev` if it hits a slower foreground occluder (e.g., player car bumper or passing car!).
+            // Reject `uv_prev` if it hits EITHER a closer foreground occluder (`z_pr > z_p * 1.18`)
+            // OR a distant background disocclusion (`z_pr < z_p * 0.45`, e.g., dark trees behind a
+            // fast-moving bright bridge pillar leaving the right edge in `snap_03`!).
             bool not_occluder = (z_p <= 0.0001)
-                || (z_pr > 0.0001 && z_pr <= z_p * 1.15 && (sp2_v < 25.0 || (all(isfinite(v_pr)) && dot(v_pr, v) > 0.30 * sp2_v)));
+                || (z_pr >= z_p * 0.45 && z_pr <= z_p * 1.18
+                    && (sp2_v < 25.0 || (all(isfinite(v_pr)) && dot(v_pr, v) > 0.30 * sp2_v)));
             if (not_occluder) {
-                prev_ok = true;
                 int2 base = int2(floor(uv_prev));
                 float2 f = frac(uv_prev);
                 float3 l0 = prevFrame.Load(int3(base, 0)).rgb;
@@ -793,6 +825,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
                 float3 l2 = prevFrame.Load(int3(base + int2(0, 1), 0)).rgb;
                 float3 l3 = prevFrame.Load(int3(base + int2(1, 1), 0)).rgb;
                 exact_prev = lerp(lerp(l0, l1, f.x), lerp(l2, l3, f.x), f.y);
+                // Reject fast lateral foreground mismatches (concrete pillars / signs leaving left/right edges).
+                bool lateral_mismatch = (abs(v.x) > abs(v.y) * 0.85 && sp2_v > 400.0
+                    && abs(luma3(exact_prev) - luma3(real_px)) > 0.22);
+                if (!lateral_mismatch) {
+                prev_ok = true;
                 prev_lo = min(min(l0, l1), min(l2, l3));
                 prev_hi = max(max(l0, l1), max(l2, l3));
                 [unroll] for (int dy = -1; dy <= 1; ++dy) {
@@ -835,6 +872,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
                 float illum_diff = abs(prevY_uv - targetY_id);
                 float illum_rel = illum_diff * rcp(max(min(prevY_uv, targetY_id), 0.042));
                 float comp_w = uv_stat * id_stat * max(smoothstep(0.040, 0.105, illum_diff), smoothstep(0.22, 0.48, illum_rel));
+                // At very high highway speed (`|v| > 35 render px`, `snap_03`), `uv_prev` reaches 150-250 output px
+                // up the road across moving overpass shadows: smoothly harmonize low-frequency illumination to
+                // `targetRGB_id` so the leaving strip never forms a rectangular brightness shelf!
+                float hi_spd_w = smoothstep(1000.0, 4200.0, sp2_v) * smoothstep(0.035, 0.11, illum_diff) * 0.78;
+                comp_w = max(comp_w, hi_spd_w);
                 if (comp_w > 0.01) {
                     // Exact zero-bias illumination transfer:
                     //   targetRGB_id + (exact_prev - prevRGB_uv) * sc_detail
@@ -848,13 +890,14 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
                     prev_lo = lerp(prev_lo, lo_tr, comp_w);
                     prev_hi = lerp(prev_hi, hi_tr, comp_w);
                 }
+                }
             }
         }
 
-        // 3) Seamless C1 crossfade between `exact_curr` and `exact_prev` across the leaving boundary!
-        //    `leave_t` reaches 1.0 smoothly 1 render px BEFORE `uv_curr` exits the frame, completely
-        //    eliminating any horizontal jump at `y ~ 1309` or `y ~ 1325`!
-        float leave_t = smoothstep(-30.0, -1.5, oob_fwd_loc);
+        // 3) Speed-adaptive C1 crossfade between `exact_curr` and `exact_prev` across the leaving boundary!
+        //    Wider crossfade at 150-245 px/frame highway speed completely erases the bottom seam in `snap_03`!
+        float leave_span = clamp(max(abs(v.x), abs(v.y)) * 0.55, 28.0, 72.0);
+        float leave_t = smoothstep(-leave_span, -1.5, oob_fwd_loc);
         float3 target_rgb;
         float3 lo_box;
         float3 hi_box;
@@ -875,12 +918,18 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
             hi_box = prev_hi;
             have_target = true;
         } else if (oob_fwd_loc > -8.0 && hasPrevFrameFlag()) {
-            // Leaving pixel whose `uv_prev` hit a foreground occluder (e.g., car bumper right above bottom strip):
-            // reconstruct smoothly from `id`'s clean road illumination.
+            // Leaving pixel whose `uv_prev` hit an occluder/disocclusion: only blend `prev_id` if
+            // color-consistent with `real_px` (prevents stamping dark background trees onto bright pillars!).
             float3 prev_id = prevFrame.Load(int3(zoomPrevOut(int2(id.xy), oMax), 0)).rgb;
-            target_rgb = 0.5 * (real_px + prev_id);
-            lo_box = min(real_px, prev_id);
-            hi_box = max(real_px, prev_id);
+            if (abs(luma3(prev_id) - luma3(real_px)) < 0.10) {
+                target_rgb = 0.5 * (real_px + prev_id);
+                lo_box = min(real_px, prev_id);
+                hi_box = max(real_px, prev_id);
+            } else {
+                target_rgb = real_px;
+                lo_box = real_px;
+                hi_box = real_px;
+            }
             have_target = true;
         }
 
@@ -889,9 +938,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
             float mismatch = maxChannel(abs(generated.rgb - clamped));
             float rel_m = mismatch * rcp(maxChannel(target_rgb) + 0.035);
             float err_amt = max(smoothstep(0.008, 0.028, mismatch), smoothstep(0.05, 0.16, rel_m));
-            // Inside the FSR leaving-seam danger zone (`oob_fwd_loc > -28`), smoothly take over with our
-            // continuous `target_rgb` so FSR's abrupt internal mode flip at `y ~ 1309` is 100% erased!
-            float seam_takeover = smoothstep(-28.0, -4.0, oob_fwd_loc);
+            // Inside the FSR leaving-seam danger zone, smoothly take over with our continuous `target_rgb`
+            // (for lateral fast foreground objects like pillars, rely on err_amt so clean FSR pixels stay smooth!).
+            float lateral_fast = (abs(v.x) > abs(v.y) * 0.85 && sp2_v > 400.0) ? 0.35 : 1.0;
+            float seam_takeover = smoothstep(-leave_span, -4.0, oob_fwd_loc) * lateral_fast;
             float amt = max(err_amt, seam_takeover) * edge_w;
             if (amt > 0.0) {
                 interpolated[id.xy] = float4(lerp(generated.rgb, target_rgb, 0.98 * amt), generated.a);
@@ -1132,19 +1182,24 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
     float2 v = s_v[lp.y][lp.x];
     float speed2 = sq(v);
 
-    // --- Path A v4: Fast background disoccluded behind moving vehicles, bumpers & tires ---
+    // --- Path A v6: Fast background disoccluded behind moving vehicles, bumpers & tires ---
     [branch] if (info < 0.0) {
+        float path_a_w = saturate(-info);
         bool have_ref = false;
         float2 uv_ref = float2(id.xy);
+        // Cap reference reach to <= 38 render px (76 output px) so high-speed driving (`v = 180..245 px`,
+        // `snap_02/03`) always samples adjacent clean asphalt instead of jumping 245 px across overpass shadows!
+        float spd_a = sqrt(max(speed2, 1e-4));
+        float cap_scale = min(0.5, 38.0 * rcp(spd_a));
 
-        int2 q = int2(floor(samplePos - 0.5 * v));
+        int2 q = int2(floor(samplePos - cap_scale * v));
         if (inside(q)) {
             float zq = depth.Load(int3(q, 0));
             float2 vq = motion(q);
             if (zq > 0.00001 && zq <= 1.0 && zq >= z * 0.65 && zq <= z * 2.60
                 && all(isfinite(vq)) && dot(vq, v) > 0.35 * speed2 && sq(vq) <= speed2 * 3.6 + 24.0)
             {
-                float2 offset = -0.25 * (v + vq);
+                float2 offset = -0.5 * cap_scale * (v + vq);
                 int2 r = int2(floor(samplePos + offset));
                 if (inside(r)) {
                     float zr = depth.Load(int3(r, 0));
@@ -1295,7 +1350,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 lane : SV_GroupThreadID, uint3 g
             float box_rel = box_mismatch * rcp(maxChannel(reference) + 0.045);
             float ghost_trust = max(smoothstep(0.014, 0.044, lp_err), smoothstep(0.11, 0.25, lp_rel));
             float grain_trust = max(smoothstep(0.044, 0.108, box_mismatch), smoothstep(0.24, 0.50, box_rel));
-            float trust = max(ghost_trust, grain_trust) * smoothstep(2.25, 10.0, speed2);
+            float trust = max(ghost_trust, grain_trust) * smoothstep(2.25, 10.0, speed2) * path_a_w;
             if (trust > 0.0) {
                 interpolated[id.xy] = float4(lerp(generated.rgb, reference, 0.98 * trust), generated.a);
             }

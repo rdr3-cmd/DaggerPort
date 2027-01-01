@@ -2,15 +2,18 @@
 
 **English** | **[فارسی (Persian Documentation)](README.fa.md)**
 
-**DaggerPort v2.3** is a high-performance Windows DirectX 12 compatibility runtime and desktop launcher built in **Rust** and **C# WPF**. It translates console DirectX 12 graphics, DXIL shaders, DirectStorage I/O, audio, and controller/PC input directly to modern Windows PCs across **NVIDIA**, **AMD**, and **Intel** GPUs — with native ultrawide support, hardware-exact ocean & underwater rendering, dedicated real-time RT/shadow denoising, AI upscaling, VBlank-paced Frame Generation, an in-game F10 frosted-glass settings overlay, and an automatic hardware-aware launcher.
+**DaggerPort v2.4** is a high-performance Windows DirectX 12 compatibility runtime and desktop launcher built in **Rust** and **C# WPF**. It translates console DirectX 12 graphics, DXIL shaders, DirectStorage I/O, audio, and controller/PC input directly to modern Windows PCs across **NVIDIA**, **AMD**, and **Intel** GPUs — with native ultrawide support, full-resolution RT reflections & DLSS Ray Reconstruction, hardware-exact ocean & underwater rendering, dedicated real-time RT/shadow denoising, AI upscaling, VBlank-paced Frame Generation (including RTX 20/30/40/50 Streamline MFG support), an in-game F10 frosted-glass settings overlay, and an automatic hardware-aware launcher.
 
 ---
 
 ## Key Features
 
-### Graphics, Ocean/Underwater, Denoising & Visual Stability Pipeline
+### Graphics, Reflections, Ocean/Underwater, Denoising & Visual Stability Pipeline
+- **Full-Resolution RT Reflections, DLSS Ray Reconstruction & Specular-Preserving SVGF v3.5 (`svgf.hlsl`, `svgf.rs`, `dlss.rs`):**
+  - Full-resolution ray-traced reflection pipeline (`global_illumination_quality = ultra`, `reflection_quality = ultra`, `mirror_quality = ultra`) paired with automatic **NVIDIA DLSS Ray Reconstruction** handoff (`ray_reconstruction = on`) so mirrors, glass, car clearcoats, and glossy epoxy/ceramic floors render crisp, detailed reflections instead of blurred half-res estimates.
+  - Upgraded **Dagger SVGF v3.5** dedicated G-Buffer denoiser (`main_pass0` 18×18 LDS, `main_pass1` 20×20 LDS) with roughness-aware reflection protection: pure mirrors (`roughness < 0.12`) bypass spatial blur completely, while smooth specular surfaces (`roughness < 0.34`, covering car paint, chrome, glass, and glossy floors) use tight 3×3 normal-locked filtering and short temporal clamping so clearcoat highlights stay razor-sharp without bleeding onto dark crevices. Automatically yields cleanly when DLSS Ray Reconstruction is active.
 - **Ocean & Underwater Overhaul (`water_surface.rs`, `926c46bab3b86bd6`):** Hardware-exact water surface depth capture from the title's water ray prepass bypasses SVGF filtering on water pixels so ocean waves, troughs, sea foam, sun sparkles, reflections, and underwater caustics render crystal-clear; full `cellBegin..cellEnd` froxel boundary coverage eliminates underwater volumetric gaps on ultrawide (`3440×1440`) and standard displays.
-- **Dagger SVGF v3.4 Dedicated G-Buffer Denoiser (`svgf.hlsl`):** Dual-PSO (`main_pass0` 18×18 LDS, `main_pass1` 20×20 LDS) fused HDR sanitizer and G-Buffer-guided spatiotemporal denoiser (~1.0 ms GPU cost) with fast Chilliant cubic gamma, 16-tap diamond+corner spatial filter, 4-tap coarse night-hole rejection, reactive smoke/exhaust/particle protection, exact water-mask bypass, and isolated night-firefly suppression while keeping headlights, streetlights, vehicles, and indoor surfaces completely clean.
+- **Shader Stability & Shadow Precision (`by_hash/code.rs`, `34fb51b8a0312e82`, `f0c91b4d2578f5bf`):** Wave32 `s_barrier` correctness for batch culling (`CS_Slod_BatchCull` and siblings), `CS_Visibility` loop guards, 4-bit sun-tile packing fix in `CS_DepthProcessing`, per-cascade early sun-shadow culling, 256-frame IGN phase cycling, and disocclusion neighbor-borrowing with `BY_FOURS` depth pre-checks.
 - **Smooth Lamp Shadows & Headlight Optics (`b1eb5db361c10621`, `d4f7cbbbf181e452`):** Up to 49/81-tap smooth local light shadows, road headlight moire-ring elimination, and recording-time 3-table hair colour & strand-width snapshotting (`hairtables.rs`).
 - **Adaptive HDR Deep-Shadow Recovery & Night Visibility (`sharpen.rs`):** Zero-FPS-cost linear-HDR deep-shadow recovery (`DAGGER_NIGHT_LIFT`) paired with `dark_edges = off` and `vignette = off` so unlit roads, buildings, trees, and skies outside bright lights at night stay cleanly visible without washing out pure blacks or over-brightening daytime scenes.
 - **Wheel Motion Stabilizer v5 (`wheel_stabilizer.hlsl`):** Stabilizes spinning vehicle tire and rim motion vectors to rigid-body velocity prior to SVGF, DLSS, and Frame Generation — eliminating wheel blur and ghosting with zero false positives on sprinting characters or flat vehicle walls.
@@ -22,16 +25,19 @@
 - **Post-Processing Shader Toggles:** Cleanly toggle Depth of Field, Motion Blur (with limit & scale), Vignette, Aim/Speed Vignette, Dark Screen Edges, and Heat Haze.
 
 ### Upscaling & Frame Generation
-- **NVIDIA DLSS Super Resolution:** Hardware-matched default (**Preset K Transformer** on RTX 40/50, fast **Preset E CNN** on RTX 20/30) with AMD **RCAS** / **CAS** post-sharpening and optional **NVIDIA DLSS Ray Reconstruction**.
+- **NVIDIA DLSS Super Resolution & Ray Reconstruction:** Default **Preset K Transformer** sharpness across NVIDIA RTX GPUs (with optional fast **Preset E CNN** override), AMD **RCAS** / **CAS** post-sharpening, and integrated **NVIDIA DLSS Ray Reconstruction** (`nvngx_dlssd.dll`) for crystal-clear RT reflections and global illumination.
 - **AMD FidelityFX Super Resolution (FSR 3.1) & Intel XeSS:** Full drop-in support for non-NVIDIA and cross-vendor GPUs.
-- **VBlank-Paced Frame Generation (2x / 3x / 4x):**
-  - Supports **NVIDIA DLSS Frame Generation** (Streamline, RTX 40/50), **AMD FSR 3.1 Frame Generation** (2x on every modern GPU), and **Intel XeSS Frame Generation** (2x on NVIDIA/AMD, up to 4x on Intel Arc).
+- **VBlank-Paced Frame Generation (2x / 3x / 4x) & RTX 20/30/40/50 MFG Support (`streamline.rs`, `dlssfg.rs`):**
+  - Supports **NVIDIA DLSS Frame Generation** via Streamline (native on RTX 40/50, plus automatic `mfg\MFGUnlocker.dll` discovery and graceful tag-drop recovery on RTX 20/30 GPUs from 6 GB up), **AMD FSR 3.1 Frame Generation** (2x on every modern GPU), and **Intel XeSS Frame Generation** (2x on NVIDIA/AMD, up to 4x on Intel Arc).
   - Lock-free VBlank display pacer (`SCREEN` synchronized) eliminates render-thread `Present()` stalls and busy-spin CPU overhead.
   - **FSR Interpolation Guard v6 (`interpolation_guard.hlsl`):** Eliminates ultrawide leaving-edge horizontal seams, teleported shadows, sunlit concrete cutout holes inside vehicle shadows, and dark overpass ghost bumpers via zero-bias illumination transfer, velocity-proportional feathering, and FOV-zoom stationary shadow tracking.
   - **Camera-Cut History Preservation (`dlssfg.rs`) & 16/32-Phase DLSS Jitter Floor (`dlss.rs`):** Keeps upscaler/FG temporal stability sharp across motion and camera transitions.
 - **Lossless Scaling (LSFG 3.1) Integration (`LosslessScaling.cs`):** Optional one-click local ZIP installation or Steam executable linking, automatic `dagger.exe` profile sync, Windows HDR color-match detection, proactive 8 GB VRAM headroom reservation, and automatic mutual exclusion with in-game Frame Generation.
 
-### High-FPS Engine & Memory Optimizations
+### High-FPS Engine, Stability & Memory Optimizations
+- **Long-Session Retail 1.0.2.1 Stability Guards (`event_pool.rs`, `interior_bounds.rs`, `entity_components.rs`, `title_code.rs`):** 64-bit CAS event/lock slot allocator preventing multi-hour `0xC0000005` crashes, safe interior bounds fallback, and null-safe entity component access stubs.
+- **Auto-Baked Post-FX Shaders & Smooth Menu/Settings Startup (`build.rs`, `pipeline/make.rs`, `host.rs`):** All 7 post-FX HLSL shaders (`shadow_resolve`, `hdr_repair`, `hdr_contact`, `interpolation_guard`, `svgf_p0`, `svgf_p1`, `wheel_stabilizer`) are pre-compiled to `.cso` at build time via Windows SDK `fxc.exe` and embedded directly in `dagger.exe` — eliminating multi-second runtime `D3DCompile` stalls and world-entry freezes — while lowering background shader compilation priority to `BELOW_NORMAL` in menus and settings for silky-smooth UI responsiveness.
+- **Smart Auto VRAM Tuner, DXGI Reservation & Lock-Safe OOM Reclaim (`cardmem.rs`, `cardmem/reserve.rs`, `cardmem/commit.rs`, `list/thin.rs`, `rt.rs`):** Live DXGI hardware reservation (`IDXGIAdapter3::SetVideoMemoryReservation`), capped 8 GB cushion budgeting with proactive compaction, lock-safe OOM reclaim-and-retry, tightened thin-list wait timeouts (`500µs / 250µs`), and thread-local FNV ray-tracing lookup caching.
 - **High-Priority TitleHeap Residency & 16 GB RAM Working-Set Reclaimer (`residency.rs`, `emptypages.rs`, `indirect.rs`):** Pins the core TitleHeap at `D3D12_RESIDENCY_PRIORITY_HIGH`, automatically trims idle zero-filled heap pages on 16 GB RAM systems (`DAGGER_TRIM_EMPTY_PAGES`), and clamps runaway explosion/particle compute dispatches to prevent GPU hangs/TDRs.
 - **L0 Direct In-Place VRAM Buffer Uploads (`objdirect.rs`, `shadow.rs`):** Routes spilled L0 uploaded buffers directly into CPU-mapped VRAM (`93%` written in-place), eliminating ~13 MB/frame of PCIe staging bounce and copy-queue stalls.
 - **High-Throughput ReBAR `heapfeed` & `D3DCOMPILE_OPTIMIZATION_LEVEL3`:** Expanded 4 MiB gap bridging and 512 KiB span batching on Resizable BAR GPUs (`D3D12_HEAP_TYPE_GPU_UPLOAD`), tiled-only `small_send` gating, and `-O3` runtime HLSL optimization.
@@ -54,12 +60,12 @@
 - **Dedicated Audio Engine:** Low-latency XMA / Opus audio decoding (`dagger-opus`) with configurable buffer size (`60–150 ms`) and high-priority audio scheduling.
 - **F10 In-Game Frosted-Glass Settings Panel (`overlay/glass.rs`) & F9 Performance HUD:** Modern translucent in-game settings overlay (`F10`) for live graphics/upscaling/FG adjustments without leaving the game, paired with the compact D3D12 performance HUD (`F9`) showing rendered FPS, Frame Generation total FPS, frametime graph, 1%/0.1% lows, GPU/CPU load, live VRAM breakdown, and pipeline counts.
 
-### Dagger Launcher v2.3 (Unified Configuration, Conflict Engine & Smart Hardware Tuner)
+### Dagger Launcher v2.4 (Unified Configuration, Conflict Engine & Smart Hardware Tuner)
 All graphics, engine, display, Lossless Scaling, control, gameplay, audio, and advanced settings live cleanly inside **Dagger Launcher**:
 - **Categorized Sidebar & Live Play Dashboard:** Grouped navigation (`LAUNCH`, `VISUALS & PERFORMANCE`, `SYSTEM`), live hardware badge, and a 4-card live configuration strip (`Console Profile`, `Upscaling`, `Frame Generation`, `Memory & Picture`) with one-click tab navigation.
 - **Automatic Conflict & Dependency Engine:** Mutually exclusive and irrelevant options (such as Lossless Scaling vs. in-game Frame Generation, TAAU render scale vs. DLSS/FSR/XeSS, Ray Reconstruction vs. shadow/contact filters, RTX-only controls, and Debug/GPU timings) automatically disable, gray out, and display an inline explanation badge so contradictory settings can never be enabled together.
 - **DXGI Hardware Probe (`HardwareProbe.cs`):** Detects your real discrete GPU (`IDXGIFactory1`), 64-bit VRAM and live OS DXGI memory budget (`IDXGIAdapter3`), CPU model and thread count, system RAM, true physical monitor resolution and refresh rate (`EnumDisplaySettingsW`), and installed upscaler/FG DLLs.
-- **One-Click Precision "Recommended for this PC":** Tunes Xbox Series X / Series S console profile, quality preset, VRAM budget, Compact/Standard allocation, upscaler + hardware-matched DLSS preset, Frame Generation + Interpolation Guard, Adaptive HDR Night Recovery (`dark_edges = off`, `gamma = 17`), and the full SVGF v3.4 anti-noise stack automatically.
+- **One-Click Precision "Recommended for this PC":** Tunes Xbox Series X / Series S console profile, quality preset, VRAM budget, Compact/Standard allocation, upscaler + DLSS Transformer Preset K / Ray Reconstruction, Frame Generation (including RTX 20/30/40/50 MFG detection) + Interpolation Guard, Adaptive HDR Night Recovery (`dark_edges = off`, `gamma = 17`), and the full SVGF v3.5 stack automatically.
 - **Searchable Engine & RT Tab + Offline Shader Cache Prep:** Live keyword filter across all 70+ Engine & RT dials, plus built-in offline shader & D3D12 pipeline pre-compilation (`Balanced`, `Full`, `Fast`) with live progress tracking.
 - **Built-In Diagnostics & Session Reporter (`SessionReport.cs`):** Captures structured logs, memory/frametime metrics, F7 frame captures, and exports clean local ZIP diagnostic bundles.
 
@@ -76,7 +82,7 @@ All graphics, engine, display, Lossless Scaling, control, gameplay, audio, and a
 │   │   ├── dagger-deflate/     # Fast native decompression (libdeflate)
 │   │   ├── dagger-formats/     # Texture detiling, XMA audio, container formats
 │   │   ├── dagger-game/        # Title hook tables, settings schema, UI prompt hooks
-│   │   ├── dagger-gpu/         # D3D12 host, SVGF v3.4, Wheel Stabilizer, ShadowFix, DLSS/FSR/XeSS, FG pacer, ReBAR heapfeed & objdirect
+│   │   ├── dagger-gpu/         # D3D12 host, SVGF v3.5, Wheel Stabilizer, ShadowFix, DLSS/RR/FSR/XeSS, Streamline FG/MFG, ReBAR heapfeed & Auto VRAM tuner
 │   │   ├── dagger-hle/         # OS/HLE modules (DirectStorage, GameInput, Audio, Mouselook, Settings)
 │   │   ├── dagger-loader/      # PE/image mapper, detours, console instruction emulation
 │   │   ├── dagger-opus/        # Opus audio decoder bindings
@@ -169,7 +175,7 @@ Output binary: `DaggerLauncher.exe` (in the repository root)
 |---|---|
 | `DAGGER_HEAP_DIRECT=0` | Disable Direct ReBAR VRAM fed heap and force copy-queue uploads |
 | `DAGGER_LIST_REUSE=0` | Disable per-list descriptor table entry reuse cache |
-| `DAGGER_SVGF=1 \| strong \| 0` | Select Dagger SVGF v3.4 mode (`1` recommended, `strong` ultra-clean, `0` off) |
+| `DAGGER_SVGF=1 \| strong \| 0` | Select Dagger SVGF v3.5 mode (`1` recommended, `strong` ultra-clean, `0` off; auto-yields to DLSS Ray Reconstruction) |
 | `DAGGER_WHEEL_STABILIZE=0` | Disable spinning wheel motion-vector stabilizer |
 | `DAGGER_FG_GUARD=0` | Disable FSR 3.1 interpolation artifact guard |
 | `DAGGER_DLSS_PRESET=K \| E` | Force DLSS Preset K (Transformer, default) or Preset E (CNN) |

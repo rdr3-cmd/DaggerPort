@@ -906,7 +906,7 @@ impl Recording {
             self.waiters.fetch_add(1, AcqRel);
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
-            let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
+            let res = self.moved.wait_timeout(inner, std::time::Duration::from_micros(500));
             self.waiters.fetch_sub(1, Release);
             drop(res);
         }
@@ -1388,7 +1388,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let inner = held(&target.inner);
             if !target.done() {
                 target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                let res = target.moved.wait_timeout(inner, std::time::Duration::from_micros(250));
                 target.waiters.fetch_sub(1, Release);
                 drop(res);
             }

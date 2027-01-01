@@ -470,11 +470,14 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = crate::cardmem::commit::retry_d3d12_oom("buffer heap", size, || {
+        let mut h: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation outside pool lock.
+        unsafe { device.CreateHeap(&desc, &mut h) }?;
+        h.ok_or_else(windows::core::Error::empty)
+    });
     let error = made.as_ref().err().map(|e| e.code());
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.ok() else {
         if len == 0 {
             return None;
         }
@@ -575,6 +578,32 @@ fn release(kind: Kind, released: Option<Heap>) {
 
 fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Emergency OOM reclaim: synchronously drops every fully empty buffer heap
+/// across card and upload pools (using non-blocking `try_lock` so re-entrant
+/// or lock-holding callers can never deadlock). Returns bytes released.
+pub(crate) fn drain_empty_heaps() -> u64 {
+    let mut reclaimed = 0u64;
+    let Ok(mut pools) = POOLS.try_lock() else {
+        return 0;
+    };
+    let mut to_drop: Vec<(Kind, Heap)> = Vec::new();
+    for kind in [Kind::Card, Kind::GeometryTiles, Kind::CardTilesFixed, Kind::Upload, Kind::Shared] {
+        for slot in pools[kind as usize].heaps.iter_mut() {
+            if slot.as_ref().is_some_and(Heap::empty)
+                && let Some(h) = slot.take()
+            {
+                reclaimed = reclaimed.saturating_add(h.size);
+                to_drop.push((kind, h));
+            }
+        }
+    }
+    drop(pools);
+    for (kind, h) in to_drop {
+        release(kind, Some(h));
+    }
+    reclaimed
 }
 
 /// Releases a cold, fully empty DEFAULT heap under local memory pressure.
